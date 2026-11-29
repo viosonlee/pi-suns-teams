@@ -45,7 +45,8 @@
 - **新增 `/team fallback` 命令族**：无参总览 5 角色备用链并标注 ✓/✗ 有效性；`/team fallback <角色>` 交互式增删排序；`set/add/remove/clear` 非交互批处理路径供脚本使用，失效模型一律拒绝。
 - **修复 doctor 误导提示**：`unknown_configured_model` 的 fixHint 从指向无修复能力的 `/team model` 改为 `/team fallback <角色>`。
 - **测试环境治理**：`test-team-cp-parent.ts` 不再读取用户活配置（`~/.pi/agent/team.json`），改为验证仓库 committed 默认配置，消除用户改配置导致的假失败。
-- **验证**：`npm test` 49/49 通过（新增 `tests/test-team-model-picker.ts` 24 项，含 fake-UI 驱动的完整交互循环）；交互菜单未在真实终端人工验收。
+- **v1.2.9.1 修正（同发布）**：模型选择改 provider 两级分组菜单（devin/auto/codearts 等分组后每组远少于 pi 的 24 项硬上限）；备用链编辑器重构为一行一条目+操作子菜单，链长上限 20；全部 `ui.select` 调用点带 `menuWithinCap` 防御断言，任何路径都不会再触发 `A select dialog must not offer more than 24 options`；组内关键词过滤限定本 provider，二级菜单 Esc=返回上级、顶层 Esc=取消。
+- **验证**：`npm test` 49/49 通过（`tests/test-team-model-picker.ts` 49 项，含 fake-UI 驱动的完整交互循环与 24 上限边界回归）；交互菜单经两轮独立对抗性评审，未在真实终端人工验收。
 
 ### v1.2.8：收口/纠偏原语、结构化证据、审查刹车、Draining 与原子派发
 
