@@ -70,6 +70,12 @@ import {
 	type ChildSpawnInfo,
 	type NativeRunnerOptions,
 } from "../team-runner.ts";
+import {
+	buildRoleConfigMenu, parseRoleMenuChoice,
+	pickModelInteractive, editFallbackChainInteractive,
+	applyFallbackAction, validateFallbackChain,
+	type PickerUI,
+} from "../team-model-picker.ts";
 import { fileURLToPath } from "node:url";
 import {
 	diagnoseTeamHealth,
@@ -89,7 +95,7 @@ const TEAM_EXTENSION_PATH = (() => {
 })();
 
 export const DEFAULT_TARGET_CONCURRENCY = 20;
-export const PI_TEAMS_VERSION = "1.2.8";
+export const PI_TEAMS_VERSION = "1.2.9";
 export const PI_TEAMS_REPO_DEFAULT = "viosonlee/pi-suns-teams";
 
 /** Numeric dotted-version comparison (pre-release suffixes ignored). Returns >0 when a > b. */
@@ -2739,6 +2745,137 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const goal = state.goal ? ` 已审核${state.goal.rounds}轮` : "";
 		const paused = Object.keys(state.unavailable ?? {}).length > 0 ? " ⚠︎" : "";
 		ctx.ui.setStatus(STATUS_KEY, state.enabled ? `${label}${goal} ${calls}${paused}` : label);
+	}
+
+	// ─── /team model & /team fallback shared persistence helpers (v1.2.9 interactive picker) ───
+
+	function buildPickerUI(ctx: ExtensionCommandContext): PickerUI {
+		return {
+			select: (t, o) => ctx.ui.select(t, o),
+			confirm: (t, x) => ctx.ui.confirm(t, x),
+			input: (t, p) => ctx.ui.input(t, p),
+			notify: (m, l) => ctx.ui.notify(m, l as "info" | "warning" | "error" | undefined),
+		};
+	}
+
+	/** Persist a model (+ optional thinking) change for a role, following the /team model write pattern. */
+	function persistRoleModel(role: Role, modelRef: string, thinking?: string): boolean {
+		const hadQuotaPause = Boolean(state.unavailable?.[role]);
+		clearRoleQuotaLock(state, role, true);
+		state.roleModel[role] = modelRef;
+		state.autoFallbackBase ??= {};
+		state.autoFallbackBase[role] = modelRef;
+		cfg.roles[role].model = modelRef;
+		roleModelUpdatedAt[role] = Date.now();
+		if (thinking) {
+			state.roleThinking ??= {};
+			state.roleThinking[role] = thinking;
+			cfg.roles[role].thinking = thinking;
+			roleThinkingUpdatedAt[role] = Date.now();
+		}
+		writeFileSync(cfgFile, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+		updateAgentFileConfig(role, { model: modelRef, thinking }, dir);
+		prices = loadPrices(modelsFile);
+		lastObservedCfgSig = probeEffectiveConfigSignature(cfgFile, dir);
+		persist();
+		return hadQuotaPause;
+	}
+
+	/** Persist a thinking-only change for a role. */
+	function persistRoleThinking(role: Role, thinking: string): void {
+		state.roleThinking ??= {};
+		state.roleThinking[role] = thinking;
+		cfg.roles[role].thinking = thinking;
+		writeFileSync(cfgFile, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+		updateAgentFileConfig(role, { thinking }, dir);
+		roleThinkingUpdatedAt[role] = Date.now();
+		lastObservedCfgSig = probeEffectiveConfigSignature(cfgFile, dir);
+		persist();
+	}
+
+	/** Persist a fallback chain for a role; an empty chain deletes the key. */
+	function persistRoleFallbacks(role: Role, chain: string[]): void {
+		if (chain.length > 0) cfg.fallbacks[role] = chain;
+		else delete cfg.fallbacks[role];
+		writeFileSync(cfgFile, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+		lastObservedCfgSig = probeEffectiveConfigSignature(cfgFile, dir);
+		persist();
+	}
+
+	/** Interactive fallback-chain editor used by both /team fallback <role> and the /team model <role> menu. */
+	async function editRoleFallbackInteractive(ctx: ExtensionCommandContext, role: Role): Promise<void> {
+		const ui = buildPickerUI(ctx);
+		const available = listSelectableModels(ctx);
+		const initial = (cfg.fallbacks[role] ?? []).slice();
+		const result = await editFallbackChainInteractive(ui, ROLE_LABEL[role], initial, available);
+		if (!result.saved) {
+			ctx.ui.notify(`已放弃对 ${ROLE_LABEL[role]} (${role}) 备用模型链的修改。`, "info");
+			return;
+		}
+		persistRoleFallbacks(role, result.chain);
+		setStatusText(ctx);
+		const desc = result.chain.length === 0 ? "（空，已移除该角色的备用链配置）" : result.chain.map((r, i) => `#${i + 1} ${r}`).join(" → ");
+		ctx.ui.notify(`✓ 已保存 ${ROLE_LABEL[role]} (${role}) 备用模型链：${desc}（已持久化保存）`, "info");
+	}
+
+	/** Unified interactive per-role config menu behind /team model <role>. Every change persists immediately. */
+	async function roleConfigInteractiveMenu(ctx: ExtensionCommandContext, role: Role): Promise<void> {
+		const ui = buildPickerUI(ctx);
+		for (;;) {
+			const available = listSelectableModels(ctx);
+			const availableRefs = new Set(available.map((m) => m.ref));
+			const menu = buildRoleConfigMenu(role, ROLE_LABEL[role], cfg, state, availableRefs);
+			const choice = await ui.select(menu.title, menu.options);
+			const action = parseRoleMenuChoice(choice);
+			if (action === "exit" || action === "cancel") return;
+			if (action === "model") {
+				const currentModel = state.roleModel[role] || cfg.roles[role]?.model || readAgentFileConfig(role, dir).model;
+				const picked = await pickModelInteractive(ui, ROLE_LABEL[role], available, currentModel);
+				if (!picked.cancelled && picked.ref) {
+					const hadQuotaPause = persistRoleModel(role, picked.ref);
+					setStatusText(ctx);
+					const matched = available.some((m) => m.ref === picked.ref);
+					const unlockMsg = hadQuotaPause ? "；已解除先前的限流/配额暂停锁" : "";
+					const warningMsg = !matched ? `\n⚠️ 提示：${picked.ref} 不在当前 pi 的可用模型列表中，子 Agent 可能无法启动。` : "";
+					ctx.ui.notify(`✓ 已将 ${ROLE_LABEL[role]} (${role}) 的模型设置为 ${picked.ref}（已持久化保存${unlockMsg}）${warningMsg}`, "info");
+				}
+				continue;
+			}
+			if (action === "thinking") {
+				const currentThinking = state.roleThinking?.[role] || cfg.roles[role]?.thinking || readAgentFileConfig(role, dir).thinking || "默认";
+				const thinkOptions = VALID_THINKING_LEVELS.map((lvl) => lvl === currentThinking ? `${lvl} (current)` : lvl);
+				const thinkChoice = await ui.select(`${role} (${ROLE_LABEL[role]}) 思考级别——当前: ${currentThinking}`, thinkOptions);
+				if (thinkChoice !== undefined) {
+					const level = thinkChoice.replace(/\s*\(current\)$/, "").trim().toLowerCase();
+					if ((VALID_THINKING_LEVELS as readonly string[]).includes(level)) {
+						persistRoleThinking(role, level);
+						setStatusText(ctx);
+						ctx.ui.notify(`✓ 已将 ${ROLE_LABEL[role]} (${role}) 的思考级别设置为 ${level}（已持久化保存）`, "info");
+					}
+				}
+				continue;
+			}
+			if (action === "fallback") {
+				await editRoleFallbackInteractive(ctx, role);
+				continue;
+			}
+			// details
+			const fileConf = readAgentFileConfig(role, dir);
+			const currentModel = state.roleModel[role] || cfg.roles[role]?.model || fileConf.model || "默认";
+			const currentThinking = state.roleThinking?.[role] || cfg.roles[role]?.thinking || fileConf.thinking || "默认";
+			const chain = cfg.fallbacks[role] ?? [];
+			const refs = new Set(available.map((m) => m.ref));
+			const chainRows = chain.length === 0
+				? "（空）"
+				: chain.map((r, i) => {
+					const mark = available.length === 0 ? "" : (refs.has(r) ? " ✓" : " ✗ 不可用");
+					return `#${i + 1} ${r}${mark}`;
+				}).join("\n");
+			ctx.ui.notify(
+				`角色：${role} (${ROLE_LABEL[role]})\n当前模型：${currentModel}\n当前思考级别：${currentThinking}\n备用模型链：\n${chainRows}\n\n非交互修改示例：\n/team model ${role} <模型名> [思考级别]\n/team fallback ${role} set <m1,m2>`,
+				"info",
+			);
+		}
 	}
 
 	function syncLiveRoleConfig(ctx?: any, opts: { persistIfChanged?: boolean } = {}): boolean {
@@ -6342,7 +6479,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				return null;
 			}
 
-			const items = ["help", "on", "off", "new", "status", "doctor", "doctor --fix", "check-update", "update", "model", "model list", "model help", "models", "tasks", "tasks archive", "tasks move", "dispatch", "solo delegated", "solo allow", "reconcile", "unpause", "gc", "gc --all", "gc --worktrees", "prune-reviews", "log", "reset", "goal", "goal status", "goal edit", "goal clear", "goal resume", "goal stop", "drain", "resume", "mode economy", "mode strict", "budget", "limits"]
+			const items = ["help", "on", "off", "new", "status", "doctor", "doctor --fix", "check-update", "update", "model", "model list", "model help", "models", "fallback", "fallback cp", "fallback booker", "fallback bridges", "fallback ayton", "fallback cameron", "tasks", "tasks archive", "tasks move", "dispatch", "solo delegated", "solo allow", "reconcile", "unpause", "gc", "gc --all", "gc --worktrees", "prune-reviews", "log", "reset", "goal", "goal status", "goal edit", "goal clear", "goal resume", "goal stop", "drain", "resume", "mode economy", "mode strict", "budget", "limits"]
 				.filter((v) => v.startsWith(prefix.trim()))
 				.map((v) => ({ value: v, label: v }));
 			return items.length > 0 ? items : null;
@@ -7048,7 +7185,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						"   保持模型不变，仅单独调整思考程度。",
 						"   例：/team model booker thinking max",
 						"5. /team model <角色>",
-						"   查看指定角色的当前详细配置。",
+						"   进入统一交互配置菜单：更换主模型 / 调整思考级别 / 编辑备用模型链 / 查看详情。",
+						"6. /team fallback",
+						"   查看 5 个角色的备用模型链及有效性标注（对照当前可用模型目录）。",
+						"7. /team fallback <角色>",
+						"   交互式编辑该角色备用模型链（添加/移除/上下移/保存，含未知条目确认）。",
+						"8. /team fallback <角色> set <m1,m2> | add <模型> | remove <模型> | clear",
+						"   非交互批处理备用链（脚本可用）；失效条目会被拒绝并列出。",
 					];
 					ctx.ui.notify(modelHelpRows.join("\n"), "info");
 					return;
@@ -7080,15 +7223,9 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					return;
 				}
 
-				// 3.1 仅查看单角色：/team model booker
+				// 3.1 统一交互入口：/team model <角色> —— 主模型/思考级别/备用链/详情一体菜单
 				if (rest.length === 1) {
-					const fileConf = readAgentFileConfig(targetRole);
-					const currentModel = state.roleModel[targetRole] || cfg.roles[targetRole]?.model || fileConf.model || "默认";
-					const currentThinking = state.roleThinking?.[targetRole] || cfg.roles[targetRole]?.thinking || fileConf.thinking || "默认";
-					ctx.ui.notify(
-						`角色：${targetRole} (${ROLE_LABEL[targetRole]})\n当前模型：${currentModel}\n当前思考级别：${currentThinking}\n\n修改示例：\n/team model ${targetRole} <模型名> [思考级别]\n/team model ${targetRole} thinking max`,
-						"info"
-					);
+					await roleConfigInteractiveMenu(ctx, targetRole);
 					return;
 				}
 
@@ -7154,7 +7291,107 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			ctx.ui.notify("用法：/team [on|off|doctor|model|models|tasks|status|reconcile|gc|unpause|prune-reviews|mode|budget|log|goal|reset]", "warning");
+			if (sub === "fallback" || sub === "fallbacks") {
+				const availableModels = listSelectableModels(ctx);
+				const availableRefs = new Set(availableModels.map((m) => m.ref));
+				const roleArg = (rest[0] ?? "").toLowerCase();
+
+				// 1. 查看全部角色备用链：/team fallback
+				if (!roleArg || roleArg === "status" || roleArg === "list" || roleArg === "ls") {
+					const rows = ["🔗 团队各角色备用模型链（额度不足时按顺序尝试）："];
+					for (const r of ROLES) {
+						const chain = cfg.fallbacks[r] ?? [];
+						if (chain.length === 0) {
+							rows.push(`• ${r} (${ROLE_LABEL[r]})：（空）`);
+							continue;
+						}
+						const annotated = chain.map((ref, i) => {
+							const mark = availableModels.length === 0 ? "" : (availableRefs.has(ref) ? " ✓" : " ✗ 不可用");
+							return `#${i + 1} ${ref}${mark}`;
+						}).join(" → ");
+						rows.push(`• ${r} (${ROLE_LABEL[r]})：${annotated}`);
+					}
+					rows.push("\n💡 常用命令：");
+					rows.push("• /team fallback <角色>                — 交互式编辑该角色备用链");
+					rows.push("• /team fallback <角色> set <m1,m2>    — 整体替换备用链");
+					rows.push("• /team fallback <角色> add <模型>     — 追加一个备用模型");
+					rows.push("• /team fallback <角色> remove <模型>  — 移除一个备用模型");
+					rows.push("• /team fallback <角色> clear          — 清空备用链");
+					ctx.ui.notify(rows.join("\n"), "info");
+					return;
+				}
+
+				const fbRole = normalizeRole(roleArg);
+				if (!fbRole) {
+					ctx.ui.notify(`未知角色 "${roleArg}"。\n支持的角色：cp, booker, bridges, ayton, cameron。`, "warning");
+					return;
+				}
+
+				// 2. 交互编辑：/team fallback <role>
+				if (rest.length === 1) {
+					await editRoleFallbackInteractive(ctx, fbRole);
+					return;
+				}
+
+				// 3. 非交互批处理：set / add / remove / clear
+				const op = (rest[1] ?? "").toLowerCase();
+				const operandRaw = rest.slice(2).join(" ").trim();
+				const currentChain = (cfg.fallbacks[fbRole] ?? []).slice();
+
+				if (op === "clear") {
+					persistRoleFallbacks(fbRole, applyFallbackAction(currentChain, { type: "clear" }));
+					setStatusText(ctx);
+					ctx.ui.notify(`✓ 已清空 ${ROLE_LABEL[fbRole]} (${fbRole}) 的备用模型链（已持久化保存）`, "info");
+					return;
+				}
+
+				if (op === "remove") {
+					if (!operandRaw) {
+						ctx.ui.notify("用法：/team fallback <角色> remove <模型>", "warning");
+						return;
+					}
+					const matched = matchModelCandidate(operandRaw, availableModels);
+					const ref = currentChain.includes(operandRaw) ? operandRaw : (matched && currentChain.includes(matched.ref) ? matched.ref : operandRaw);
+					if (!currentChain.includes(ref)) {
+						ctx.ui.notify(`备用链中不存在 "${operandRaw}"，未做修改。\n当前链：${currentChain.join(" → ") || "（空）"}`, "warning");
+						return;
+					}
+					const next = applyFallbackAction(currentChain, { type: "remove", ref });
+					persistRoleFallbacks(fbRole, next);
+					setStatusText(ctx);
+					ctx.ui.notify(`✓ 已从 ${ROLE_LABEL[fbRole]} (${fbRole}) 备用链移除 ${ref}：${next.join(" → ") || "（空）"}（已持久化保存）`, "info");
+					return;
+				}
+
+				if (op === "set" || op === "add") {
+					if (!operandRaw) {
+						ctx.ui.notify(`用法：/team fallback <角色> ${op} <模型${op === "set" ? "1,模型2,..." : ""}>`, "warning");
+						return;
+					}
+					const tokens = (op === "set" ? operandRaw.split(/[,\s]+/) : [operandRaw]).map((s) => s.trim()).filter(Boolean);
+					const refs = tokens.map((tok) => matchModelCandidate(tok, availableModels)?.ref ?? tok);
+					const next = op === "set"
+						? applyFallbackAction(currentChain, { type: "set", refs })
+						: refs.reduce((chain, ref) => applyFallbackAction(chain, { type: "add", ref }), currentChain);
+					// 失效条目拒绝并列出（仅在能拿到可用模型目录时校验）
+					if (availableRefs.size > 0) {
+						const { unknown } = validateFallbackChain(next, availableRefs);
+						if (unknown.length > 0) {
+							ctx.ui.notify(`✗ 已拒绝：以下条目不在当前可用模型列表中：${unknown.join(", ")}\n请用 /team model list 查看可用模型，或先 /team fallback ${fbRole} 交互确认保留。`, "warning");
+							return;
+						}
+					}
+					persistRoleFallbacks(fbRole, next);
+					setStatusText(ctx);
+					ctx.ui.notify(`✓ 已更新 ${ROLE_LABEL[fbRole]} (${fbRole}) 备用模型链：${next.join(" → ") || "（空）"}（已持久化保存）`, "info");
+					return;
+				}
+
+				ctx.ui.notify(`未知操作 "${op}"。\n用法：/team fallback <角色> [set <m1,m2> | add <模型> | remove <模型> | clear]`, "warning");
+				return;
+			}
+
+			ctx.ui.notify("用法：/team [on|off|doctor|model|models|fallback|tasks|status|reconcile|gc|unpause|prune-reviews|mode|budget|log|goal|reset]", "warning");
 		},
 	});
 

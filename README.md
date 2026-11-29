@@ -39,6 +39,14 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
+### v1.2.9：交互式模型与备用链配置
+
+- **`/team model <角色>` 统一交互菜单**：更换主模型/调整思考级别/编辑备用模型链/查看详情一站式完成，全部菜单化操作（`ctx.ui.select`，pi TUI 与 pi-web 浏览器对话框均支持），不用再背模型 ID 或手写 JSON。
+- **新增 `/team fallback` 命令族**：无参总览 5 角色备用链并标注 ✓/✗ 有效性；`/team fallback <角色>` 交互式增删排序；`set/add/remove/clear` 非交互批处理路径供脚本使用，失效模型一律拒绝。
+- **修复 doctor 误导提示**：`unknown_configured_model` 的 fixHint 从指向无修复能力的 `/team model` 改为 `/team fallback <角色>`。
+- **测试环境治理**：`test-team-cp-parent.ts` 不再读取用户活配置（`~/.pi/agent/team.json`），改为验证仓库 committed 默认配置，消除用户改配置导致的假失败。
+- **验证**：`npm test` 49/49 通过（新增 `tests/test-team-model-picker.ts` 24 项，含 fake-UI 驱动的完整交互循环）；交互菜单未在真实终端人工验收。
+
 ### v1.2.8：收口/纠偏原语、结构化证据、审查刹车、Draining 与原子派发
 
 - **Batch 1 收口死锁打通与撤回/纠偏原语**：`team_tasks update` 元数据结算（非 live 目标的 `done/cancelled/superseded`）与无关 write-vs-read 锁解耦，消除「`yield` 催结算、`update` 拒结算」死锁；`W-rev-*` 审查任务默认 `readMode:"snapshot"`，不再阻塞同文件修复单派发（STALE 由 `deliveryVersion`/`fingerprint` 判定）；新增一等公民 `action:"cancel"`（native/hosted 统一停止尝试，fail-closed：停止未确认绝不释放 lease）与 `action:"steer"` 受控父子通信；`WorkTask` 新增可变 `brief`/`briefHistory`，`action:"amend"` 原地修正 brief/acceptance/scope，`retryAsRework` 原地重试避免编号膨胀；统一 `decideReviewPolicy`，`manualDispatch` 继承到自动审查/返工任务，schedulerPump 不再偷跑手动任务。

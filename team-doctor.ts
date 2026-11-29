@@ -118,7 +118,7 @@ export function diagnoseTeamHealth(input: TeamDoctorInput): TeamDoctorReport {
 				severity: "warn",
 				autoFixable: false,
 				summary: `以下角色/备用链配置了当前不可用的模型：${unknownRoles.join(", ")}`,
-				fixHint: "使用 /team model <角色> <可用模型> 切换，或更新 team.json 中不可用的备用模型 ID。",
+				fixHint: "使用 /team fallback <角色> 交互修复（或 /team model <角色> 更换主模型），或编辑 team.json 中不可用的备用模型 ID。",
 			});
 		}
 	}

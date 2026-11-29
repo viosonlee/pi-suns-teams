@@ -29,6 +29,7 @@ CORE_FILES=(
   "team-runner.ts"
   "team-host.ts"
   "team-doctor.ts"
+  "team-model-picker.ts"
 )
 ROLES=("cp" "booker" "bridges" "ayton" "cameron")
 SCRIPTS=("update.sh" "uninstall.sh")

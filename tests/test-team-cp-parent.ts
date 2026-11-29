@@ -83,8 +83,11 @@ test("legacy config without mainModelPolicy stays preserve", () => {
 	assert.equal(merged.roles.cp.maxCalls, 0, "legacy caps are ignored");
 });
 
-test("committed team.json adds preserve without changing the mode models", () => {
-	const local = loadConfigFrom(`${agentDir()}/team.json`);
+test("committed team.default.json adds preserve without changing the mode models", () => {
+	// Environment-independent: read the repo-committed default config, never the
+	// live user team.json (user overrides must not break this regression asset).
+	const defaultConfigPath = new URL("../config/team.default.json", import.meta.url).pathname;
+	const local = loadConfigFrom(defaultConfigPath);
 	assert.equal(local.mainModelPolicy, "preserve");
 	assert.equal(local.economyModel, "magpie/codex/gpt-6.1-sol");
 	assert.equal(local.strictModel, "magpie/codex/gpt-6.1-sol");
