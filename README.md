@@ -39,6 +39,12 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
+### v1.3.0：人话汇报、反问硬拦截、轻侦察配额与自动裂变并行门禁
+
+- **Phase A 人话汇报与反问硬拦截（根治「W-112 天书」与无背景反问）**：新增 `humanTaskLabel` / `humanTaskWithStatus` / `humanizeNextTaskEntry`，将调度器、门禁、`ledgerPrompt`、`describeScopeHold` 与 `Auto-dispatched` 回显统一改为「功能标题 + 涉及文件 + 角色 + 内部号」前置；新增 `humanQuestionGuard` 拦截向用户抛出裸 `W-*`/`Q-*`/`D-*`/`del_*`、无背景（`detail < 30` 字）、选项缺影响说明（每个非 `custom` 选项均须 `detail >= 20` 字）或裸二元标签（是/否/允许/拒绝）的 `ask_user` / `request_human_intervention`；新增 `buildUserDecisionCard` 生成含「需要你决定的事 / 正在并行推进 / 已完成的功能模块 / 进度概览」的中文决策卡，并在 `team_tasks` 与 `yield` 阻塞处自动附带。
+- **Phase B 轻侦察配额、自动裂变与防挤牙膏门禁（根治「拆不好 / 串行挤牙膏」）**：新增 `parentScoutQuota`（默认每轮 3 次轻量只读定位，`read` 自动封顶 120 行，严禁主会话跑构建/测试）并重写 `buildPolicy` 三段式拆单工作流；新增 `suggestTaskSplit` 确定性拆分方案与 `autoSplit: true` 自动裂变入账（生成并行分片 + 串行集成单），支持 `scouting: true` 两阶段探测单（自动派生只读 `W-scout-*` + `planned` 意图单，`amend` 回填 `writePaths` + `publish: true` 激活），并用 `isSubstantiveWaiver` 严堵敷衍豁免；新增 `shouldWarnTrickle` 防挤牙膏门禁（未分解需求仍存且仅 ≤1 任务在跑时拦截提醒一次，二次调用放行防死锁）。
+- **验证**：`npm test` 51/51 测试文件全部通过（新增 `tests/test-team-human-reporting.ts` 35 项、`tests/test-team-decomposition-parallel.ts` 21 项）。
+
 ### v1.2.9：交互式模型与备用链配置
 
 - **`/team model <角色>` 统一交互菜单**：更换主模型/调整思考级别/编辑备用模型链/查看详情一站式完成，全部菜单化操作（`ctx.ui.select`，pi TUI 与 pi-web 浏览器对话框均支持），不用再背模型 ID 或手写 JSON。
