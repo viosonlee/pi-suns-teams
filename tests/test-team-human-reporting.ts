@@ -277,7 +277,39 @@ await test("humanQuestionGuard: options without any detail → block", () => {
 		}],
 	}, board);
 	assert.ok(guard);
-	assert.ok(/options without explaining/.test(guard!.reason), guard!.reason);
+	assert.ok(/missing an impact explanation/.test(guard!.reason), guard!.reason);
+});
+
+await test("humanQuestionGuard: every option must have detail (first option has detail, second missing → block)", () => {
+	const { board } = fixture();
+	const guard = humanQuestionGuard("ask_user", {
+		questions: [{
+			question: "登录流程先上线哪一半？",
+			detail: LONG_DETAIL,
+			options: [
+				{ label: "先上线单点登录", value: "sso", detail: "只放开 SSO 入口，老账号维持现状，回滚成本最低" },
+				{ label: "先上线密码登录", value: "pwd" },
+			],
+		}],
+	}, board);
+	assert.ok(guard, "second option missing detail must be blocked");
+	assert.ok(/option 2.*missing an impact explanation/.test(guard!.reason), guard!.reason);
+});
+
+await test("humanQuestionGuard: bare binary option labels (是/否/allow/reject) → block", () => {
+	const { board } = fixture();
+	const guard = humanQuestionGuard("ask_user", {
+		questions: [{
+			question: "是否继续执行迁移？",
+			detail: LONG_DETAIL,
+			options: [
+				{ label: "允许", value: "allow", detail: "继续执行迁移脚本并覆盖现有会话配置表" },
+				{ label: "拒绝", value: "reject", detail: "停止迁移并保留当前旧版会话表结构不变" },
+			],
+		}],
+	}, board);
+	assert.ok(guard, "bare binary label must be blocked");
+	assert.ok(/bare binary label/.test(guard!.reason), guard!.reason);
 });
 
 await test("humanQuestionGuard: options WITH detail → allowed, browser-added custom option ignored", () => {
@@ -392,6 +424,23 @@ await test("buildUserDecisionCard: priority order is stable across calls", () =>
 	assert.equal(first, second, "card must be deterministic");
 	assert.ok(first.indexOf("先处理这个") < first.indexOf("后处理这个"), first);
 	assert.ok(first.indexOf("后处理这个") < first.indexOf("最后处理这个"), first);
+	assert.ok(first.includes("【正在并行推进】"), first);
+	assert.ok(first.includes("【已完成的功能模块】"), first);
+});
+
+await test("buildUserDecisionCard: failed or ESCALATE tasks also trigger the decision card and show active/done modules", () => {
+	const { board, writer, scout } = fixture();
+	scout.status = "done";
+	writer.status = "reported";
+	writer.reviewVerdict = "ESCALATE";
+	writer.reason = "架构边界存在两种不兼容方案，需确认采用哪种。";
+	const card = buildUserDecisionCard(board);
+	assert.ok(card, "ESCALATE task must produce a decision card");
+	assert.ok(card!.includes("架构边界存在两种不兼容方案"), card!);
+	assert.ok(card!.includes("【正在并行推进】"), card!);
+	assert.ok(card!.includes("Create JWT middleware"), card!);
+	assert.ok(card!.includes("【已完成的功能模块】"), card!);
+	assert.ok(card!.includes("Scout login entry points"), card!);
 });
 
 console.log(`\n${passed} human-reporting tests passed!`);

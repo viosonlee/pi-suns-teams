@@ -593,8 +593,18 @@ export function humanQuestionGuard(toolName: string, input: Record<string, unkno
 			return { block: true, reason: `Blocked ask_user: question ${index + 1} is missing a usable detail (got ${detail.length} chars). Each question must carry a detail (>=30 chars) explaining what changed / current state / why a decision is needed.` };
 		}
 		const options = Array.isArray(question.options) ? (question.options as Array<Record<string, unknown>>).filter(o => o && typeof o === "object" && String(o.value ?? "") !== "custom" && String(o.label ?? "") !== "custom") : [];
-		if (options.length > 0 && !options.some(o => typeof o.detail === "string" && o.detail.trim().length >= 20)) {
-			return { block: true, reason: `Blocked ask_user: question ${index + 1} offers options without explaining their impact (got ${options.length} option(s), none with detail >=20 chars). Say what each choice changes for the user.` };
+		if (options.length > 0) {
+			const bareLabelRe = /^(?:是|否|允许|拒绝|同意|不同意|继续|取消|好|不好|yes|no|ok|okay|allow|reject|deny|confirm|cancel)[.!?。！？]*$/i;
+			const bareIndex = options.findIndex(o => bareLabelRe.test(String(o.label ?? "").trim()));
+			if (bareIndex >= 0) {
+				const bareLabel = String(options[bareIndex]!.label ?? "").trim();
+				return { block: true, reason: `Blocked ask_user: question ${index + 1} option ${bareIndex + 1} uses a bare binary label ("${bareLabel}"). Name the concrete action each option takes and explain its impact in detail (>=20 chars).` };
+			}
+			const missingIndex = options.findIndex(o => !(typeof o.detail === "string" && o.detail.trim().length >= 20));
+			if (missingIndex >= 0) {
+				const label = String(options[missingIndex]!.label ?? `#${missingIndex + 1}`).trim();
+				return { block: true, reason: `Blocked ask_user: question ${index + 1} option ${missingIndex + 1} ("${label}") is missing an impact explanation (every option needs detail >=20 chars saying what that choice changes for the user).` };
+			}
 		}
 	}
 	return undefined;
@@ -3249,7 +3259,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			if (other.id !== task.id && reviewingReadAllowed(task, other)) continue;
 			const path = other.id === task.id ? (task.writePaths[0] || other.writePaths[0] || "(same task)") : sharedConflictPath(task, other);
 			const since = other.dispatchedAt ?? "unknown";
-			return `${other.id} (${other.status}, since ${since}) holds ${describeConflictMode(task, other)} ${path}. ${nextActionForScopeHold(other)}`;
+			return `${humanTaskLabel(other)} (${other.status}, since ${since}) holds ${describeConflictMode(task, other)} ${path}. ${nextActionForScopeHold(other)}`;
 		}
 		for (const other of board().tasks) {
 			if (other.id === task.id) continue;
@@ -3257,7 +3267,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			if (!taskConflict(task, other) || reviewingReadAllowed(task, other)) continue;
 			const path = sharedConflictPath(task, other);
 			const since = other.dispatchedAt ?? "unknown";
-			return `${other.id} (${other.status}, since ${since}) holds ${describeConflictMode(task, other)} ${path}. ${nextActionForScopeHold(other)}`;
+			return `${humanTaskLabel(other)} (${other.status}, since ${since}) holds ${describeConflictMode(task, other)} ${path}. ${nextActionForScopeHold(other)}`;
 		}
 		return undefined;
 	}
@@ -4093,9 +4103,11 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					yieldedBlockerWarnedDigest = digest;
 					const summary = blockers.slice(0, 6).map(b => humanTaskWithStatus(b)).join("; ");
 					const extra = blockers.length > 6 ? ` (+${blockers.length - 6} more)` : "";
+					const card = buildUserDecisionCard(board());
+					const cardNote = card ? `\n\n【可直接转发给用户的进度与决策摘要】\n${card}` : "";
 					return {
 						block: true,
-						reason: `Cannot quietly yield_to_subsessions while ${blockers.length} blocked/uncertain/failed task(s) need action or user escalation: ${summary}${extra}. Resolve/reconcile/split worktrees for what can move now, OR report these exact blockers and needed decisions directly to the user in your message BEFORE yielding.`,
+						reason: `Cannot quietly yield_to_subsessions while ${blockers.length} blocked/uncertain/failed task(s) need action or user escalation: ${summary}${extra}. Resolve/reconcile/split worktrees for what can move now, OR report these exact blockers and needed decisions directly to the user in your message BEFORE yielding.${cardNote}`,
 					};
 				}
 			}
@@ -6065,6 +6077,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				if (params.action === "add") addedIds = addTasks(candidate, params.tasks, ctx.cwd, {
 					manualDispatch: params.autoDispatch === false,
 					manualDispatchReason: params.autoDispatch === false ? "team_tasks add with autoDispatch:false; explicit dispatch requested." : undefined,
+					autoSplit: params.autoSplit === true,
 				}).map(t => t.id);
 				else if (params.action === "update") {
 					if (!Array.isArray(params.updates) || !params.updates.length) throw new Error("updates must be nonempty.");
@@ -6287,6 +6300,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							title: raw.title as string | undefined,
 							dependsOn: raw.dependsOn as string[] | undefined,
 							retryAsRework: raw.retryAsRework === true,
+							publish: raw.publish === true,
 							reason: typeof raw.reason === "string" ? raw.reason : "",
 							evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(e => typeof e === "string") : [],
 							by: "parent",
@@ -6377,11 +6391,15 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				}
 				const responseText = params.action === "archive" ? archivePrompt(board()) : currentLedgerPrompt();
 				const drainNote = state.draining ? `\n\n[DRAIN MODE ACTIVE since ${state.draining.at}] No new tasks will launch (auto-dispatch and team_dispatch gated); in-flight children settle normally. /team resume or clear draining to continue.` : "";
-				const extra = (autoDispatched.length > 0 ? `\n\n[TEAM SCHEDULER] Auto-dispatched ${autoDispatched.length} subagents: ${autoDispatched.join(", ")}.` : "") + (rolledBackToDraft.length ? `\n\n[ROLLBACK-TO-DRAFT] Auto-dispatch fully failed for ${rolledBackToDraft.join(", ")} — the batch returned to draft (no IDs burned into failed/retry rows). Fix the cause, then team_tasks action "publish" to retry.` : "") + drainNote;
 				const curBoard = board();
-				// Phase A 交付 4: a decision card the parent can forward to the user verbatim (blocked tasks and
-				// unclaimed requests only), appended on the two actions the parent reads most often.
-				const decisionCard = params.action === "list" || params.action === "update" ? buildUserDecisionCard(curBoard) : undefined;
+				const dispatchedLabels = autoDispatched.map(id => {
+					const t = curBoard.tasks.find(x => x.id === id);
+					return t ? humanTaskLabel(t) : id;
+				});
+				const extra = (autoDispatched.length > 0 ? `\n\n[TEAM SCHEDULER] Auto-dispatched ${autoDispatched.length} subagents: ${dispatchedLabels.join(", ")}.` : "") + (rolledBackToDraft.length ? `\n\n[ROLLBACK-TO-DRAFT] Auto-dispatch fully failed for ${rolledBackToDraft.join(", ")} — the batch returned to draft (no IDs burned into failed/retry rows). Fix the cause, then team_tasks action "publish" to retry.` : "") + drainNote;
+				// Phase A 交付 4: a decision card the parent can forward to the user verbatim (blocked/failed/escalated
+				// tasks and unclaimed requests), appended on inspection and mutation actions.
+				const decisionCard = ["list", "update", "add", "dispatch", "cancel"].includes(String(params.action)) ? buildUserDecisionCard(curBoard) : undefined;
 				const decisionNote = decisionCard ? `\n\n【可直接转发给用户的进度与决策摘要】\n${decisionCard}` : "";
 				// Batch 3 §2b: unified read-only lifecycle view, injected with this host's honest
 				// liveness probe. Pure assembly (buildChildLifecycleView) never mutates state and never

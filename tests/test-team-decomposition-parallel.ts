@@ -13,6 +13,8 @@ import {
 	newLedger,
 	addRequest,
 	addTasks,
+	amendTask,
+	readyTasks,
 	uncoveredRequests,
 	shouldWarnTrickle,
 	trickleGateDigest,
@@ -305,6 +307,63 @@ await test("phase-B wiring ships in the default config file", async () => {
 	const { readFileSync } = await import("node:fs");
 	const shipped = JSON.parse(readFileSync(new URL("../config/team.default.json", import.meta.url), "utf8"));
 	assert.equal(shipped.parentScoutQuota, 3, "config/team.default.json must ship parentScoutQuota");
+});
+
+await test("addTasks with autoSplit: true automatically splits a coarse task into parallel parts + integration task", () => {
+	const board = newLedger();
+	const q = addRequest(board, "并行重构六个模块文件", "user").id;
+	const created = addTasks(board, [{
+		title: "Migrate auth layer",
+		role: "bridges",
+		requestIds: [q],
+		dependsOn: [],
+		readPaths: [],
+		writePaths: ["src/a/1.ts", "src/a/2.ts", "src/a/3.ts", "src/b/4.ts", "src/b/5.ts", "src/b/6.ts"],
+		acceptance: ["all six files migrated cleanly"],
+	}], cwd, { autoSplit: true });
+	assert.equal(created.length, 3, "expected 2 parallel part tasks + 1 integration task");
+	assert.equal(created[0].title, "Migrate auth layer (part 1/2)");
+	assert.equal(created[1].title, "Migrate auth layer (part 2/2)");
+	assert.equal(created[2].title, "Migrate auth layer (integration)");
+	assert.deepEqual(created[2].dependsOn, [created[0].id, created[1].id]);
+	assert.deepEqual(readyTasks(board).map(t => t.id), [created[0].id, created[1].id], "only part tasks are immediately dispatchable; integration waits on dependsOn");
+});
+
+await test("addTasks with scouting: true creates read-only W-scout-* + draft W-*, then amendTask publish promotes to ready", () => {
+	const board = newLedger();
+	const q = addRequest(board, "定位并修复未知路径下的登录问题", "user").id;
+	const created = addTasks(board, [{
+		id: "W-50",
+		title: "Fix unknown login regression",
+		role: "bridges",
+		scouting: true,
+		requestIds: [q],
+		dependsOn: [],
+		readPaths: ["src/auth"],
+		writePaths: [],
+		acceptance: ["login regression fixed and verified"],
+	}], cwd);
+	assert.equal(created.length, 2, "expected W-scout-50 + draft W-50");
+	const [scout, intent] = created;
+	assert.equal(scout.id, "W-scout-50");
+	assert.equal(scout.declaredReadOnly, true);
+	assert.equal(scout.status, "ready");
+	assert.equal(intent.id, "W-50");
+	assert.equal(intent.status, "planned", "scouting intent starts as planned draft");
+	assert.deepEqual(intent.dependsOn, ["W-scout-50"]);
+
+	// Once scouting finishes and concrete writePaths are known, amend + publish activates W-50.
+	scout.status = "done";
+	amendTask(board, {
+		id: "W-50",
+		writePaths: [`${cwd}/src/auth/login.ts`],
+		publish: true,
+		reason: "Scout W-scout-50 identified src/auth/login.ts",
+		evidence: ["scout report: src/auth/login.ts:42"],
+	});
+	assert.equal(intent.status, "ready");
+	assert.equal(intent.declaredReadOnly, false);
+	assert.deepEqual(intent.writePaths, [`${cwd}/src/auth/login.ts`]);
 });
 
 console.log(`\n${passed} decomposition/parallel tests passed!`);

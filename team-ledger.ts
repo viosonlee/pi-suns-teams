@@ -392,6 +392,8 @@ export interface TaskSpec {
 export interface AddTasksOptions {
 	manualDispatch?: boolean;
 	manualDispatchReason?: string;
+	/** Phase B 交付 2: when true, coarse tasks are automatically expanded into parallel part tasks + an integration task instead of throwing. */
+	autoSplit?: boolean;
 }
 
 /**
@@ -500,8 +502,91 @@ function splitProposalHint(spec: { title?: unknown; role?: unknown; writePaths?:
 export function addTasks(board: WorkLedger, values: unknown, cwd: string, options: AddTasksOptions = {}): WorkTask[] {
 	if (!Array.isArray(values) || values.length === 0) throw new Error("tasks must be a nonempty array.");
 	let next = board.nextTask;
-	const created = values.map(raw => {
+	// Phase B 交付 2 + 两阶段 scouting: expand `autoSplit: true` coarse specs and `scouting: true` intent specs before validation.
+	const expandedValues: Record<string, unknown>[] = [];
+	for (const raw of values) {
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid task object.");
+		const spec = raw as Record<string, unknown>;
+		const wantsScouting = spec.scouting === true || spec.stage === "scouting";
+		if (wantsScouting) {
+			const targetId = spec.id === undefined ? `W-${next++}` : text(spec.id, "id");
+			if (/^W-\d+$/.test(targetId)) next = Math.max(next, Number(targetId.slice(2)) + 1);
+			const scoutId = `W-scout-${targetId.replace(/^W-/, "")}`;
+			const title = text(spec.title, "title");
+			const rawReads = Array.isArray(spec.readPaths) ? spec.readPaths : [];
+			const rawWrites = Array.isArray(spec.writePaths) ? spec.writePaths : [];
+			const baseDeps = Array.isArray(spec.dependsOn) ? spec.dependsOn.map(String) : [];
+			expandedValues.push({
+				id: scoutId,
+				title: `Scout exact files for: ${title}`,
+				role: "bridges",
+				declaredReadOnly: true,
+				reviewTier: "none",
+				requestIds: spec.requestIds,
+				dependsOn: baseDeps,
+				readPaths: [...new Set([...rawReads, ...rawWrites])],
+				writePaths: [],
+				acceptance: [`List exact target file paths for "${title}" so the parent can amend ${targetId} with concrete writePaths`],
+			});
+			expandedValues.push({
+				...spec,
+				id: targetId,
+				stage: "draft",
+				scouting: undefined,
+				dependsOn: [...baseDeps, scoutId],
+				writePaths: [],
+				declaredReadOnly: true,
+				brief: `${typeof spec.brief === "string" && spec.brief.trim() ? `${spec.brief.trim()}\n` : ""}[SCOUTING INTENT] Waiting for ${scoutId} to report concrete writePaths; call team_tasks action="amend" with writePaths (and publish:true) to activate.`,
+			});
+			continue;
+		}
+		const wantsAutoSplit = spec.autoSplit === true || options.autoSplit === true;
+		const waiver = typeof spec.splitWaiverReason === "string" && spec.splitWaiverReason.trim() ? spec.splitWaiverReason.trim() : undefined;
+		if (wantsAutoSplit && !waiver) {
+			const proposal = suggestTaskSplit({
+				title: spec.title,
+				role: spec.role,
+				writePaths: spec.writePaths,
+				acceptance: spec.acceptance,
+			});
+			if (proposal && proposal.tasks.length >= 3) {
+				const partSpecs = proposal.tasks.slice(0, -1);
+				const integrationSpec = proposal.tasks[proposal.tasks.length - 1]!;
+				const baseDeps = Array.isArray(spec.dependsOn) ? spec.dependsOn.map(String) : [];
+				const partIds: string[] = [];
+				for (const part of partSpecs) {
+					const partId = `W-${next++}`;
+					partIds.push(partId);
+					expandedValues.push({
+						...spec,
+						id: partId,
+						title: part.title,
+						role: part.role,
+						writePaths: part.writePaths,
+						acceptance: part.acceptance,
+						dependsOn: baseDeps,
+						autoSplit: undefined,
+					});
+				}
+				const integrationId = spec.id === undefined ? `W-${next++}` : text(spec.id, "id");
+				if (/^W-\d+$/.test(integrationId)) next = Math.max(next, Number(integrationId.slice(2)) + 1);
+				expandedValues.push({
+					...spec,
+					id: integrationId,
+					title: integrationSpec.title,
+					role: integrationSpec.role,
+					writePaths: [],
+					declaredReadOnly: true,
+					acceptance: integrationSpec.acceptance,
+					dependsOn: partIds,
+					autoSplit: undefined,
+				});
+				continue;
+			}
+		}
+		expandedValues.push(spec);
+	}
+	const created = expandedValues.map(raw => {
 		const spec = raw as Record<string, unknown>;
 		const id = spec.id === undefined ? `W-${next++}` : text(spec.id, "id");
 		if (!/^W-[A-Za-z0-9_-]+$/.test(id)) throw new Error("Task id must start with W- and contain only letters, digits, _ or -.");
@@ -1301,7 +1386,7 @@ function humanReasonOptions(reason: string): string[] {
  * Internal ids are demoted to a trailing parenthetical.
  */
 export function buildUserDecisionCard(board: WorkLedger): string | undefined {
-	const blocked = board.tasks.filter(t => t.status === "blocked");
+	const blocked = board.tasks.filter(t => t.status === "blocked" || t.status === "failed" || t.status === "uncertain" || t.reviewVerdict === "ESCALATE");
 	const uncovered = uncoveredRequests(board);
 	if (blocked.length === 0 && uncovered.length === 0) return undefined;
 	const clip = (text: string, max: number): string => {
@@ -1314,6 +1399,10 @@ export function buildUserDecisionCard(board: WorkLedger): string | undefined {
 		const title = clip(task.title, 60);
 		return text ? `${text}（任务：${title}）` : title;
 	};
+	const taskFiles = (task: WorkTask): string => {
+		const files = (task.writePaths.length > 0 ? task.writePaths : task.readPaths).filter(p => typeof p === "string" && p.trim() !== "").map(humanPathTail);
+		return files.length > 0 ? files.slice(0, 4).join(", ") + (files.length > 4 ? ` +${files.length - 4}` : "") : "未登记具体文件";
+	};
 	const items: string[] = [];
 	let index = 0;
 	for (const task of blocked) {
@@ -1323,10 +1412,9 @@ export function buildUserDecisionCard(board: WorkLedger): string | undefined {
 		const decision = options.length >= 2
 			? `请选择：${options.join("；")}`
 			: "需要确认是否继续推进，以及希望如何调整（缩减范围 / 换方案 / 暂时搁置）";
-		const files = (task.writePaths.length > 0 ? task.writePaths : task.readPaths).filter(p => typeof p === "string" && p.trim() !== "").map(humanPathTail);
 		items.push([
 			`${index}) 功能：${featureOf(task)}`,
-			`   涉及文件：${files.length > 0 ? files.slice(0, 4).join(", ") + (files.length > 4 ? ` +${files.length - 4}` : "") : "未登记具体文件"}`,
+			`   涉及文件：${taskFiles(task)}`,
 			`   卡点：${reason || "子任务报告受阻，但没有写明具体原因"}`,
 			`   需要你决定：${decision}`,
 			`   （内部号：${task.id}）`,
@@ -1342,11 +1430,27 @@ export function buildUserDecisionCard(board: WorkLedger): string | undefined {
 			`   （内部号：${req.id}）`,
 		].join("\n"));
 	}
+	const doneTasks = board.tasks.filter(t => t.status === "done" && !t.id.startsWith("W-rev-"));
+	const activeTasks = board.tasks.filter(t => (t.status === "running" || t.status === "reviewing" || t.status === "reported") && !t.id.startsWith("W-rev-"));
 	const done = board.tasks.filter(t => t.status === "done").length;
 	const live = board.tasks.filter(t => !terminalWork(t.status) && t.status !== "blocked").length;
+	const activeLines = activeTasks.length > 0
+		? activeTasks.slice(0, 5).map(t => `- 「${clip(t.title, 44)}」（涉及: ${taskFiles(t)}, 状态: ${t.status}）`)
+		: ["- 当前无正在并行运行的子任务"];
+	if (activeTasks.length > 5) activeLines.push(`- 另有 ${activeTasks.length - 5} 项在办任务`);
+	const doneLines = doneTasks.length > 0
+		? doneTasks.slice(-5).map(t => `- 「${clip(t.title, 44)}」（改动: ${taskFiles(t)}）`)
+		: ["- 暂无已完成模块"];
+	if (doneTasks.length > 5) doneLines.push(`- 另有 ${doneTasks.length - 5} 项早期已完成模块`);
 	return [
 		"【需要你决定的事】",
 		...items,
+		"",
+		"【正在并行推进】",
+		...activeLines,
+		"",
+		"【已完成的功能模块】",
+		...doneLines,
 		"",
 		"【进度概览】",
 		`- 已完成 ${done} 项，在办 ${live} 项，卡住待决定 ${blocked.length} 项，尚无任务承接的需求 ${uncovered.length} 项`,
@@ -3109,6 +3213,8 @@ export interface AmendInput {
 	title?: string;
 	dependsOn?: string[];
 	retryAsRework?: boolean;
+	/** Promote a planned/scouting intent task to ready once concrete writePaths are filled in. */
+	publish?: boolean;
 	reason: string;
 	evidence: string[];
 	by?: string;
@@ -3201,7 +3307,13 @@ export function amendTask(board: WorkLedger, input: AmendInput): WorkTask {
 		if (!Array.isArray(input.writePaths) || !input.writePaths.every(p => typeof p === "string")) throw new Error(`${task.id}: writePaths must be a string array.`);
 		if (task.role === "cp" && input.writePaths.length) throw new Error(`${task.id}: cp tasks cannot own writes; amend refused.`);
 		task.writePaths = input.writePaths.map(String);
+		if (task.writePaths.length > 0 && task.declaredReadOnly) task.declaredReadOnly = false;
 		changed.push("writePaths");
+	}
+	if (input.publish && task.status === "planned") {
+		task.stage = "publish";
+		task.status = "ready";
+		changed.push("publish");
 	}
 	if (input.dependsOn !== undefined) {
 		if (!Array.isArray(input.dependsOn) || !input.dependsOn.every(d => typeof d === "string")) throw new Error(`${task.id}: dependsOn must be a string array.`);
