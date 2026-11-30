@@ -25,7 +25,7 @@ import {
 	buildChildLifecycleView, assessFullDispatchFailure, rollbackDispatchedBatchToDraft,
 	reviewDispatchOwnershipProblem, setManualDispatchHold, releaseManualDispatchHold,
 	isMetadataSettlementTransition, decideCancelAction, validateSteerTarget, amendTask, formatHolderRejection, preserveManualDispatchOnReadyReturn, decideReviewPolicy,
-	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, REPORT_INLINE_CLIP,
+	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, computeAcceptanceAudit, acceptanceAuditLines, REPORT_INLINE_CLIP,
 	humanTaskLabel, buildUserDecisionCard, uncoveredRequests, shouldWarnTrickle,
 	type WorkTask, type WorkLedger,
 } from "../team-ledger.ts";
@@ -96,7 +96,7 @@ const TEAM_EXTENSION_PATH = (() => {
 })();
 
 export const DEFAULT_TARGET_CONCURRENCY = 20;
-export const PI_TEAMS_VERSION = "1.3.0";
+export const PI_TEAMS_VERSION = "1.3.1";
 export const PI_TEAMS_REPO_DEFAULT = "viosonlee/pi-suns-teams";
 
 /** Numeric dotted-version comparison (pre-release suffixes ignored). Returns >0 when a > b. */
@@ -834,7 +834,7 @@ export function buildTaskContract(taskId: string, scope?: { role: string; title?
 		"5) unresolved issues and risks",
 		"6) whether a lead decision is needed; explicitly state complete/done only when ALL acceptance, integration and cleanup obligations are satisfied (otherwise INCOMPLETE and actionable next steps)",
 		"Role authority: Booker is the senior executor and may make bounded local technical decisions inside the assigned goal/scope; CP retains global architecture, user-scope changes and major arbitration. Bridges/Ayton/Cameron execute assigned tasks and report decisions needed to CP; they have no task authority to change requirements or choose global/local technical direction.",
-		"Review policy: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption. Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small/granular non-decision read or write tasks. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. Exemption only changes who reviews: an exempt delivery stays reported and the main CP accepts it after checking the evidence. Explicit deterministic + autoAccept:true still requires ALL acceptance criteria to be objective assertions (file:/artifact: existence, exit code 0); test-count prose is not auto-verified. That is the only route that settles without a reviewer or a parent acceptance call. Review tasks and parent/CP orchestration never auto-accept.",
+		"Review policy: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption. Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small/granular non-decision read or write tasks. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. Exemption only changes who reviews: an exempt delivery stays reported and the main CP accepts it after checking the evidence. Explicit deterministic + autoAccept:true still requires ALL acceptance criteria to be objective assertions (file:/artifact: existence, exit code 0); test-count prose is not auto-verified. v1.3.1 acceptance binding: exit-code assertions verify ONLY the command they name (`npm test exits with code 0` requires the harness to observe npm test itself exiting 0, last-wins across retries); a bare `exit code 0` names no command and can never machine-verify. file:/artifact: assertions require the file written within the attempt window, never pre-existing. The machine audit accompanies every delivery; accepting done against a FAIL audit line is rejected. That is the only route that settles without a reviewer or a parent acceptance call. Review tasks and parent/CP orchestration never auto-accept.",
 		...(scope ? [`Delivery review settings: reviewTier=${scope.reviewTier ?? "unset"} autoAccept=${scope.autoAccept ?? "unset"} reviewerRole=${scope.reviewerRole ?? "unset"}.`] : []),
 		"Exemption is not self-review or permission to skip evidence: report a clean terminal result with real file/command evidence. Do not claim completion for failures, aborted/unverified/incomplete output, integration or cleanup that is still pending, or outstanding dependencies. Existing reviewer holds and CP REWORK obligations remain binding.",
 		...(needsFullWorktreeBlock ? [
@@ -1891,13 +1891,13 @@ export function buildPolicy(mode: Mode, cfg: TeamConfig): string {
 		"- cameron (Cameron Johnson — Release & Ops + Docs): Build & packaging preparation, test-env / physical-device package deployment, release scripts, documentation (`README`, `CHANGELOG`), test plans/checklists, JSONL matrices, and requirement-code-evidence-doc consistency. Does NOT alter core product logic, does NOT duplicate ayton's tests, and does NOT act as default code reviewer.",
 		"Role-routing hard-line: Route ALL automated testing, UIQA, bug reproduction, AND physical-device/hardware QA verification to Ayton (NEVER route testing to Booker). Route builds, packaging, test/device deployment, release assets, and documentation to Cameron. Route routine code spelunking, branch/unmerged-commit inventory, branch-state scouting, worktree residue checks, log searches, and residual cleanup probes to Bridges by default (declare `declaredReadOnly: true` when investigation needs no writes). Reserve CP strictly for `W-rev-*` independent code reviews, global architecture decisions, and major technical arbitration; reserve Booker strictly for high-difficulty/complex/cross-module/protocol/concurrency implementation and tough unresolved troubleshooting.",
 		"Role authority: Booker is the senior executor with bounded local technical decisions within its assigned goal/scope; CP retains global architecture, user-scope changes and major arbitration. Bridges/Ayton/Cameron have execution/reporting authority only, not product decision authority; escalate scope or technical direction choices to CP. Review waiver never grants product decision authority.",
-		"Reviewer independence and exemptions: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption so test runs, builds/deployments, and docs settle quickly after parent evidence inspection. Booker and Bridges (product code writers) default to independent CP review (`W-rev-*`); explicit reviewTier:none waives review for bounded read-only analysis or small/granular non-decision tasks without requiring autoAccept:true. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review for any role. Exemption routes the delivery to the main Head Coach: the task stays reported and the parent accepts it with ONE team_tasks update after checking the evidence, so no reviewer child is spent on routine QA/release deliveries. Explicit deterministic + autoAccept:true retains the ALL machine-assertions gate, never a semantic waiver, and is the only automatic route. Review tasks and CP/parent orchestration never auto-accept. Existing current-delivery reviewer obligations and CP REWORK verdicts cannot be bypassed; never cancel old reviewers to apply new defaults.",
+		"Reviewer independence and exemptions: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption so test runs, builds/deployments, and docs settle quickly after parent evidence inspection. Booker and Bridges (product code writers) default to independent CP review (`W-rev-*`); explicit reviewTier:none waives review for bounded read-only analysis or small/granular non-decision tasks without requiring autoAccept:true. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review for any role. Exemption routes the delivery to the main Head Coach: the task stays reported and the parent accepts it with ONE team_tasks update after checking the evidence, so no reviewer child is spent on routine QA/release deliveries — the completion notice carries the machine audit and acceptance is rejected whenever any audit line is FAIL, so the parent accepts machine-verified facts, not prose. Explicit deterministic + autoAccept:true retains the ALL machine-assertions gate, never a semantic waiver, and is the only automatic route. Review tasks and CP/parent orchestration never auto-accept. Existing current-delivery reviewer obligations and CP REWORK verdicts cannot be bypassed; never cancel old reviewers to apply new defaults.",
 		"For deliveries requiring independent review, use the ledger's automatically created W-rev-<id> assigned to cp, never self-review by the implementer. Do NOT manually register W-rev-* via team_tasks add. Dispatch the auto-created reviewer with VERDICT and one CRITERION per AC with file:line or observed command evidence; the ledger settles reviewer and worker on verified PASS.",
 		"Parent sideline discipline: delegate ALL code/filesystem investigation, editing (bridges/booker), testing (ayton), docs (cameron), and code review/deep technical audit (cp). Keep only intent analysis, task decomposition, DAG bookkeeping, Agent dispatch, arbitration, and final team_goal acceptance in the main session. Never get impatient while dispatched children are running and start doing their job yourself — wait for completion notices or do one join when no ready work remains.",
 		"Every dispatch brief must include: goal, scope, allowed/forbidden paths, acceptance evidence, and only necessary context (file/symbol/error). Do not transcribe the whole conversation.",
 		"Use team_tasks to maintain the persistent additive request/task ledger before dispatch. A new user request adds scope; it never implicitly cancels older requests, tasks, or acceptance conditions. Resolve each request with evidence (including answered/non-actionable messages); cancellation/supersession needs explicit user authority, reason and source evidence.",
 		"Decompose work into small, single-slice verifiable deliverables (1-3 ACs, 1-3 concrete files per task), NEVER one large multi-layer role bundle. Two-Phase Fan-Out: for unfamiliar or cross-file features/bugs, FIRST launch 1 fast read-only bridges scout (`declaredReadOnly: true`, `reviewTier: \"none\"`) to map exact `file:line` targets and parallel slices; THEN fan out narrow file-scoped tasks in parallel across bridges/booker in the shared workspace (`WORKTREE_NOT_USED`) plus separate concrete-file `ayton` test tasks (never lock generic `tests/` directory on feature tasks). Only isolate into a temporary git worktree for genuine concurrent same-file source collisions (never for docs/checklists or read-only checks, max 5 concurrent extra worktrees, and avoid heavy duplicate `bin/`/`obj/` caches). Use `reviewTier: \"none\"` on narrow unambiguous single-file slices to eliminate review ceremony overhead, or integrate slices cleanly before one combined `cp` review + `ayton` regression. Register request IDs, dependencies, concrete read/write scopes and acceptance. Include TEAM_TASK: W-id in each Agent prompt. Parent tasks may cover decisive analysis/acceptance; retain separate integration/regression/cleanup obligations where needed.",
-		"Deterministic Scheduler & Concurrency Utilization: The deterministic Scheduler automatically manages subagent capacity up to 20 concurrency slots. Calling team_tasks or team_dispatch programmatically auto-dispatches all ready independent tasks in parallel and auto-backfills empty slots immediately as subtasks complete. Explicit deterministic + autoAccept:true deliverables with ALL objective assertions verified (file/artifact existence, exit code 0) auto-accept and unlock successors; declare test counts as `exit code 0` criteria instead, prose counts route to review. Review-exempt deliveries skip the reviewer child but still need one parent acceptance call; batch those acceptances with the next dispatch instead of reviewing trivia.",
+		"Deterministic Scheduler & Concurrency Utilization: The deterministic Scheduler automatically manages subagent capacity up to 20 concurrency slots. Calling team_tasks or team_dispatch programmatically auto-dispatches all ready independent tasks in parallel and auto-backfills empty slots immediately as subtasks complete. Explicit deterministic + autoAccept:true deliverables with ALL objective assertions verified (file/artifact existence within the attempt window, the criterion's own command observed exiting 0) auto-accept and unlock successors; declare commands explicitly (`npm test exits with code 0`) because a bare `exit code 0` names no command and can never machine-verify, and prose counts route to review. Review-exempt deliveries skip the reviewer child but still need one parent acceptance call; the completion notice carries the per-criterion machine audit and acceptance is rejected when any audit line is FAIL — batch clean acceptances with the next dispatch instead of reviewing trivia.",
 		"Scheduling is rolling, not wave/barrier based: proactively analyze ALL open user requests upfront and decompose independent items into fine file-scoped or worktree-isolated W-* tasks to keep up to 20 parallel slots filled—never trickle 1-3 tasks and yield while open backlog remains. As each child returns, immediately settle reported work, unlock successors, split write-scope bottlenecks into independent worktrees where appropriate, and refill free slots. NEVER use yield_to_subsessions to dodge a scope lock, blocked reviewer, or unresolved dependency: resolve/split/reconcile what you can now, OR explicitly escalate every concrete blocker and needed human decision directly to the user before stopping/yielding.",
 		"Prefer Agent resume for rework when the existing worker's role and cwd still fit the task; do not restart only to repeat background. Existing children retain their creation-time role snapshot. If an old child refuses an approved task because its role instructions are obsolete, confirm it has stopped, then start a fresh child with a concise evidence handoff; do not repeatedly resume the obsolete role or duplicate live writes.",
 		"Dispatch every ready independent task in the same response via background Agent calls (run_in_background: true); do not serialize work that has no real dependency. Multiple workers of the same role are allowed; do not start all roles by default.",
@@ -3637,6 +3637,26 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							dirty = true;
 						}
 					}
+					// v1.3.1 Stage 2: compute the per-criterion machine audit at ingestion time for EVERY
+					// non-review worker delivery, before any acceptance decision. The audit is the machine
+					// half of the delivery verdict: deterministic settlement consumes it, the review-exempt
+					// parent's acceptance gate enforces it, and the completion notification surfaces it.
+					// Prose criteria are absent from the audit by design — they remain parental judgement.
+					if (!isRevTask && !isReviewTask(task)) {
+						const auditVerdicts = computeAcceptanceAudit(task.acceptance, {
+							executions: task.structuredEvidence?.executions ?? [],
+							cwd: (ctx as any)?.cwd || process.cwd(),
+							dispatchedAt: task.dispatchedAt,
+							worktreePath: task.worktreePath,
+						});
+						if (auditVerdicts.length) {
+							const auditLines = acceptanceAuditLines(auditVerdicts);
+							if (JSON.stringify(task.acceptanceAudit ?? []) !== JSON.stringify(auditLines)) {
+								task.acceptanceAudit = auditLines;
+								dirty = true;
+							}
+						}
+					}
 					// Batch 1 §1.4: unified review policy. A cp non-review brief is exempt through the same decision
 					// path as ayton/cameron defaults; isReviewTask guard preserved below.
 					const cpBriefExempt = task.role === "cp" && !isReviewTask(task) && decideReviewPolicy(task.role, task).spawnReviewerOnDelivery === false;
@@ -4313,7 +4333,36 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				...(activeRunId ? { runId: activeRunId } : {}),
 				completedAt: new Date().toISOString(),
 			};
-			const msgContent = `Subagent ${info.role} (${sessionId.slice(0, 8)}${info.taskId ? `, ${info.taskId}` : ""}) ${statusWord}.${failureNote ? ` ${failureNote}` : ""}${errorLine}${report ? `\n\n${report}` : ""}`;
+			// v1.3.1 Stage 2: surface the machine audit in the completion notice itself, so the parent
+			// can accept/reject from the notification without a follow-up ledger read. The ingestion path
+			// recomputes the same verdicts onto task.acceptanceAudit; computing here (from the same
+			// harness-observed inputs) guarantees the notice carries machine facts even when ingestion
+			// has not run yet. Failures are always listed; passes are summarized compactly.
+			let auditBlock = "";
+			const noticeTask = relatedTask ?? (info.taskId ? board().tasks.find(t => t.id === info.taskId) : undefined);
+			if (noticeTask && !isReviewTask(noticeTask) && info.success && Array.isArray(noticeTask.acceptance)) {
+				try {
+					const refs = collectEvidenceRefs(info.reportText ?? "", noticeTask.worktreePath || ctxStore.current?.cwd || process.cwd());
+					const extracted = extractStructuredEvidence(info.reportText ?? "", refs, {
+						observedCommands: info.observedCommands,
+						observedFailures: info.observedFailedCommands,
+						observedExecutions: info.observedExecutions,
+					});
+					const noticeVerdicts = computeAcceptanceAudit(noticeTask.acceptance, {
+						executions: extracted.executions ?? [],
+						cwd: ctxStore.current?.cwd || process.cwd(),
+						dispatchedAt: noticeTask.dispatchedAt,
+						worktreePath: noticeTask.worktreePath,
+					});
+					if (noticeVerdicts.length) {
+						const failed = noticeVerdicts.filter(v => !v.verified);
+						const passed = noticeVerdicts.length - failed.length;
+						auditBlock = `\n\n[ACCEPTANCE AUDIT] ${passed}/${noticeVerdicts.length} machine criteria verified` +
+							(failed.length ? ` — FAILURES (acceptance is machine-blocked until reworked):\n` + failed.map(v => `  ✗ ${v.criterion}: ${v.detail}`).join("\n") : " — all machine criteria PASS; safe to accept.");
+					}
+				} catch { /* audit is advisory in the notice; ingestion recomputes authoritatively */ }
+			}
+			const msgContent = `Subagent ${info.role} (${sessionId.slice(0, 8)}${info.taskId ? `, ${info.taskId}` : ""}) ${statusWord}.${failureNote ? ` ${failureNote}` : ""}${errorLine}${auditBlock}${report ? `\n\n${report}` : ""}`;
 			if (activeInlineNoticeSink) {
 				activeInlineNoticeSink.push({ customType: "pi-web:subagent-notification", content: msgContent, details: msgDetails });
 				if (markCompletionNotified(relatedTask, activeRunId)) persist();
@@ -4483,7 +4532,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					const steerBlock = pendingSteers.length
 						? `\nPending parent steering (recorded after your last dispatch — apply these now):\n${pendingSteers.map((m: string) => `- ${sanitizePromptDirectiveText(m)}`).join("\n")}`
 						: "";
-					const prompt = `TEAM_TASK: ${task.id}\nGoal: ${safeTitle}\nRole: ${role}\nRead Paths: ${task.readPaths.join(", ") || "none"}\nWrite Paths: ${task.writePaths.join(", ") || "none"}\nAcceptance Criteria:\n${task.acceptance.map((a: string) => `- ${sanitizePromptDirectiveText(a)}`).join("\n")}${briefBlock}${steerBlock}${reviewBlock}\n\n${buildTaskContract(task.id, task)}`;
+					const deliverablesBlock = Array.isArray(task.deliverables) && task.deliverables.length
+						? `\nDeliverables (produce these exact files first — the machine audit verifies each exists, non-empty, written during THIS attempt):\n${task.deliverables.map((d: string) => `- ${sanitizePromptDirectiveText(d)}`).join("\n")}`
+						: "";
+					const prompt = `TEAM_TASK: ${task.id}\nGoal: ${safeTitle}\nRole: ${role}\nRead Paths: ${task.readPaths.join(", ") || "none"}\nWrite Paths: ${task.writePaths.join(", ") || "none"}\nAcceptance Criteria:\n${task.acceptance.map((a: string) => `- ${sanitizePromptDirectiveText(a)}`).join("\n")}${deliverablesBlock}${briefBlock}${steerBlock}${reviewBlock}\n\n${buildTaskContract(task.id, task)}`;
 					
 					const rawCallRes = await executeFn("Agent", {
 						subagent_type: role,
@@ -6036,6 +6088,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					requestIds: { type: "array", items: { type: "string" } }, dependsOn: { type: "array", items: { type: "string" } },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
 					acceptance: { type: "array", items: { type: "string" } },
+					deliverables: { type: "array", items: { type: "string" }, description: "v1.3.1 deliverables-first: exact output file paths this task owes. Each must be covered by writePaths and becomes a machine artifact: acceptance criterion (freshness-audited within the attempt window), and the dispatch prompt instructs the child to produce them first." },
 					brief: { type: "string", description: "Optional mutable working brief injected into dispatch/resume prompts. Acceptance remains the hard verification contract; amend briefs via action \"amend\"." },
 					reviewTier: { type: "string", enum: ["deterministic", "llm", "none", "advisory"], description: "advisory: independent feedback through the same reviewer lane but NEVER gates settlement (verdict recorded verbatim, worker stays reported). Unset: Ayton (QA/real-device) & Cameron (Release/Ops/Docs) default review-exempt; Booker & Bridges default CP review. none: explicit waiver for bounded analysis or small single-file/non-decision tasks. llm: independent CP review. deterministic: existing ALL machine assertions gate with autoAccept:true (the only automatic settlement route). Exemption skips the reviewer child but the parent still accepts the reported delivery. Existing reviewer obligations are preserved." },
 					autoAccept: { type: "boolean", description: "false requests review even for exempt roles; true is required for deterministic machine acceptance, but not for Ayton/Cameron defaults or reviewTier:none. Never bypasses evidence or existing CP holds. NOTE: reviewTier:\"none\" takes precedence over autoAccept:false (no reviewer spawns; the delivery stays reported until the parent explicitly settles done) — use reviewerRole or reviewTier:\"llm\" to force review on an exempt-tier task." },
@@ -6073,6 +6126,89 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const params = rawParams as Record<string, unknown>;
 			refreshNativeNotifications(ctx);
 			try {
+				// v1.3.1 Stage 2 ledger-liveness fix: host IO (session messages, child stops) used to
+				// run INSIDE the clone→mutate→commit window. While those awaits suspended, any concurrent
+				// mutation committed against the LIVE ledger; the stale candidate afterwards overwrote it
+				// wholesale and the concurrent change silently vanished (reproduced as the W-ledger-loss).
+				// The pipeline below is now strictly synchronous; every IO happens up front and the commit
+				// never crosses an await, so a committed candidate can never overwrite newer live state.
+				const steerIo = new Map<string, string>();
+				const stopIo = new Map<string, { stopped: boolean; detail: string }>();
+				if (params.action === "steer" && Array.isArray(params.steers)) {
+					for (const raw of params.steers as Array<Record<string, unknown>>) {
+						if (!isObject(raw) || typeof raw.message !== "string" || !raw.message.trim()) throw new Error("steer entries require a non-empty message.");
+						const task = board().tasks.find(t => t.id === raw.id);
+						const check = validateSteerTarget(task, parentSessionId);
+						if (!check.ok) throw new Error(`steer ${String(raw.id)}: ${check.reason}`);
+						const sid = task!.sessionId!;
+						let delivery = "";
+						if (task!.executionTransport === "hosted") {
+							const executeFn = typeof (ctx as any)?.executeTool === "function" ? (ctx as any).executeTool.bind(ctx) : toolLauncher;
+							if (executeFn) {
+								try {
+									await executeFn("send_session_message", { sessionId: sid, message: `[PARENT STEER for ${task!.id}] ${raw.message.trim()}` }, { signal: new AbortController().signal });
+									delivery = "delivered-via-host";
+								} catch (steerErr) {
+									delivery = `host delivery failed: ${steerErr instanceof Error ? steerErr.message : String(steerErr)}`;
+								}
+							} else {
+								delivery = "no host executeTool; steer recorded but not delivered";
+							}
+						} else {
+							delivery = isSubagentActive(sid)
+								? "NOT DELIVERED: native running children have no message channel; the steer is recorded in ledger evidence and will reach the child as follow-up instructions on resume/rework (Agent with resume + TEAM_TASK line)"
+								: "child not active; steer recorded and applies to the next resume/rework dispatch";
+						}
+						steerIo.set(String(raw.id), delivery);
+					}
+				}
+				if (params.action === "cancel" && Array.isArray(params.updates)) {
+					const provParent = parentSessionId || ctx?.sessionManager?.getSessionId?.() || "";
+					for (const raw of params.updates as Array<Record<string, unknown>>) {
+						const task = board().tasks.find(t => t.id === raw.id);
+						if (!task) continue;
+						const sessionId = task.sessionId;
+						let childLive = false;
+						if (sessionId) {
+							if (task.executionTransport === "hosted") {
+								const snap = hasHostedTerminalSnapshotOnDisk(sessionId, { ...hostedOptions(ctx), reportNotBefore: task.dispatchedAt, runId: task.runId });
+								if (!snap) childLive = true;
+							} else if (isSubagentActive(sessionId)) childLive = true;
+						}
+						if (terminalWork(task.status)) continue;
+						const provenanceOk = !sessionId || !(task.sessionId || task.runId || task.dispatchedAt) || verifyHostedChildProvenance(sessionId, provParent).ok;
+						if (!provenanceOk) continue;
+						if (decideCancelAction(task, childLive).action !== "stop_required") continue;
+						const sid = decideCancelAction(task, childLive).sessionId;
+						let stopped = false;
+						let stopDetail = "";
+						if (task.executionTransport === "hosted") {
+							const executeFn = typeof (ctx as any)?.executeTool === "function" ? (ctx as any).executeTool.bind(ctx) : toolLauncher;
+							if (executeFn) {
+								try {
+									await executeFn("manage_subsession", { sessionId: sid, action: "stop" }, { signal: new AbortController().signal });
+									let snap = false;
+									for (let pollAttempt = 0; pollAttempt < 8 && !snap; pollAttempt++) {
+										snap = hasHostedTerminalSnapshotOnDisk(sid, { ...hostedOptions(ctx), reportNotBefore: task.dispatchedAt, runId: task.runId });
+										if (!snap && pollAttempt < 7) await new Promise(r => setTimeout(r, 500));
+									}
+									stopped = snap;
+									stopDetail = snap ? "hosted stop confirmed by terminal snapshot" : "hosted stop requested but terminal snapshot not visible after a bounded wait";
+								} catch (stopErr) {
+									stopDetail = `hosted stop call failed: ${stopErr instanceof Error ? stopErr.message : String(stopErr)}`;
+								}
+							} else {
+								stopDetail = "no host executeTool available for manage_subsession stop";
+							}
+						} else {
+							const res = await awaitStopSubagent(sid, 10_000);
+							stopped = res === "stopped";
+							stopDetail = res === "stopped" ? "native child SIGTERM/SIGKILL confirmed stopped" : res === "not-tracked" ? "child not tracked in this process (possibly already exited or launched in another host process)" : "stop signal sent but child exit was not confirmed within timeout";
+							if (res === "not-tracked") stopped = false;
+						}
+						stopIo.set(String(raw.id), { stopped, detail: stopDetail });
+					}
+				}
 				const candidate = structuredClone(board());
 				let pruneSummary = "";
 				let addedIds: string[] = [];
@@ -6206,41 +6342,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							if (task.runId) writeLease({ ...task });
 							cancelResults.push(`${task.id}: cancelled (${decision.reason})`);
 						} else if (decision.action === "stop_required") {
-							const sid = decision.sessionId;
-							let stopped = false;
-							let stopDetail = "";
-							if (boardTask?.executionTransport === "hosted") {
-								// Best available hosted stop mechanism: pi-web's manage_subsession stop. If the host
-								// does not expose it, fail closed with explicit instructions.
-								const executeFn = typeof (ctx as any)?.executeTool === "function" ? (ctx as any).executeTool.bind(ctx) : toolLauncher;
-								if (executeFn) {
-									try {
-										await executeFn("manage_subsession", { sessionId: sid, action: "stop" }, { signal: new AbortController().signal });
-										// Batch 1 review M5: the snapshot flush can lag the stop acknowledgement — poll
-										// briefly (bounded, ~4s) before concluding the stop is unconfirmed, so a correctly
-										// stopped hosted child is not stranded in blocked. Still fails closed after the window.
-										let snap = false;
-										for (let pollAttempt = 0; pollAttempt < 8 && !snap; pollAttempt++) {
-											snap = hasHostedTerminalSnapshotOnDisk(sid, { ...hostedOptions(ctx), reportNotBefore: boardTask?.dispatchedAt, runId: boardTask?.runId });
-											if (!snap && pollAttempt < 7) await new Promise(r => setTimeout(r, 500));
-										}
-										stopped = snap;
-										stopDetail = snap ? "hosted stop confirmed by terminal snapshot" : "hosted stop requested but terminal snapshot not visible after a bounded wait";
-									} catch (stopErr) {
-										stopDetail = `hosted stop call failed: ${stopErr instanceof Error ? stopErr.message : String(stopErr)}`;
-									}
-								} else {
-									stopDetail = "no host executeTool available for manage_subsession stop";
-								}
-							} else {
-								const res = await awaitStopSubagent(sid, 10_000);
-								stopped = res === "stopped";
-								stopDetail = res === "stopped" ? "native child SIGTERM/SIGKILL confirmed stopped" : res === "not-tracked" ? "child not tracked in this process (possibly already exited or launched in another host process)" : "stop signal sent but child exit was not confirmed within timeout";
-								if (res === "not-tracked") {
-									// Not tracked here and not proven running: treat as unconfirmed, fail closed.
-									stopped = false;
-								}
-							}
+							// Synchronous: the stop IO already ran in the pre-clone IO phase (v1.3.1 ledger-liveness
+							// fix). The same provenance/liveness gates re-validated here are deterministic, so an
+							// entry in stopIo exists exactly when the pre-phase decided to stop this child. If the
+							// entry is missing the IO never ran — fail closed exactly like an unconfirmed stop.
+							const ioResult = stopIo.get(String(task.id));
+							const stopped = ioResult?.stopped === true;
+							const stopDetail = ioResult?.detail ?? "stop IO did not run (pre-validation outcome differed); treated as unconfirmed";
 							if (stopped) {
 								task.status = "cancelled";
 								task.reason = reason;
@@ -6316,33 +6424,12 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					if (!Array.isArray(params.steers) || !params.steers.length) throw new Error("steer requires a nonempty steers array of { id, message }");
 					const steerResults: string[] = [];
 					for (const raw of params.steers as Array<Record<string, unknown>>) {
-						if (!isObject(raw) || typeof raw.message !== "string" || !raw.message.trim()) throw new Error("steer entries require a non-empty message.");
+						// Synchronous: the host send already ran in the pre-clone IO phase (v1.3.1 ledger-liveness fix);
+						// here we only re-validate against the candidate and record the outcome in evidence.
 						const task = candidate.tasks.find(t => t.id === raw.id);
 						const check = validateSteerTarget(task, parentSessionId);
 						if (!check.ok) throw new Error(`steer ${String(raw.id)}: ${check.reason}`);
-						const live = board().tasks.find(t => t.id === task!.id);
-						const sid = live?.sessionId ?? task!.sessionId!;
-						let delivery = "not-delivered";
-						if (live?.executionTransport === "hosted") {
-							// Hosted children can receive session messages through the host mechanism.
-							const executeFn = typeof (ctx as any)?.executeTool === "function" ? (ctx as any).executeTool.bind(ctx) : toolLauncher;
-							if (executeFn) {
-								try {
-									await executeFn("send_session_message", { sessionId: sid, message: `[PARENT STEER for ${task!.id}] ${raw.message.trim()}` }, { signal: new AbortController().signal });
-									delivery = "delivered-via-host";
-								} catch (steerErr) {
-									delivery = `host delivery failed: ${steerErr instanceof Error ? steerErr.message : String(steerErr)}`;
-								}
-							} else {
-								delivery = "no host executeTool; steer recorded but not delivered";
-							}
-						} else {
-							// Native process children have no live stdin/session-message channel in this codebase;
-							// fail closed with an explicit honest route instead of pretending delivery.
-							delivery = isSubagentActive(sid)
-								? "NOT DELIVERED: native running children have no message channel; the steer is recorded in ledger evidence and will reach the child as follow-up instructions on resume/rework (Agent with resume + TEAM_TASK line)"
-								: "child not active; steer recorded and applies to the next resume/rework dispatch";
-						}
+						const delivery = steerIo.get(String(raw.id)) ?? "not-delivered";
 						task!.evidence = [...(task!.evidence ?? []), `[STEER] ${new Date().toISOString()} ${delivery}: ${raw.message.trim().slice(0, 500)}`];
 						candidate.revision++;
 						steerResults.push(`${task!.id}: ${delivery}`);

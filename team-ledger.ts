@@ -97,6 +97,8 @@ export interface WorkTask {
 	structuredEvidence?: StructuredEvidence;
 	/** v1.3.1: per-criterion machine verdicts from the latest autoAcceptTask evaluation (PASS/FAIL lines). */
 	acceptanceAudit?: string[];
+	/** v1.3.1 Stage 2: exact output paths this task owes (first-class deliverables). */
+	deliverables?: string[];
 	/** Batch 2 §2.2: reviewTier "advisory" — feedback is recorded but NEVER gates worker settlement. */
 	reviewAdvisory?: boolean;
 	/**
@@ -385,6 +387,8 @@ export function parseTeamTaskId(prompt: string): string | undefined {
 export interface TaskSpec {
 	id?: string; title: string; requestIds: string[]; role: string;
 	dependsOn: string[]; readPaths: string[]; writePaths: string[]; acceptance: string[];
+	/** v1.3.1: exact output paths this task owes. Each becomes a machine artifact: acceptance criterion and must be covered by writePaths. */
+	deliverables?: string[];
 	splitWaiverReason?: string;
 	/** Mutable operator/working brief; injected into dispatch prompts. Acceptance stays the hard verification contract. */
 	brief?: string;
@@ -613,6 +617,30 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 		if ((role === "cp") && writePaths.length) throw new Error(`${id}: ${role} tasks cannot own writes (received writePaths: ${writePaths.join(", ")}). Fix: set writePaths: [] (and declaredReadOnly: true), or assign write work to booker/bridges/cameron/ayton (tests/artifacts only).`);
 		const title = text(spec.title, "title");
 		const acceptance = strings(spec.acceptance, "acceptance", true);
+		// v1.3.1 Stage 2 (deliverables first-class): declared deliverables are exact output paths the
+		// task owes. Each one becomes a machine `artifact:` acceptance criterion when not already covered,
+		// so artifact freshness/emptiness are audited automatically and the dispatch prompt makes the
+		// deliverables-first workflow explicit. Coverage by writePaths is enforced so the declaration can
+		// never point at output the task is not allowed to write.
+		const deliverablesRaw = Array.isArray(spec.deliverables) ? spec.deliverables.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(p => p.trim().replace(/\\/g, "/").replace(/^\.\//, "")) : [];
+		const deliverables = [...new Set(deliverablesRaw)].filter(p => !p.startsWith("/") && !p.split("/").includes("..") && !/[\\/]$/.test(p));
+		if (deliverablesRaw.length && deliverables.length !== new Set(deliverablesRaw).size) {
+			throw new Error(`${id}: every deliverable must be a relative file path inside the workspace (no absolute paths, no .., no directory entries). Received: ${deliverablesRaw.join(", ")}.`);
+		}
+		if (deliverables.length) {
+			// Coverage is judged against the RAW user-written writePaths so `tests/` covers `tests/x.ts`
+			// regardless of how the path normaliser treats trailing slashes.
+			const rawWrites = Array.isArray(rawWritePaths) ? rawWritePaths.filter((p): p is string => typeof p === "string").map(p => p.trim().replace(/\\/g, "/").replace(/^\.\//, "")) : [];
+			const covered = (d: string): boolean => rawWrites.some(wp => {
+				if (wp === d) return true;
+				const dir = wp.endsWith("/") ? wp : wp + "/";
+				return d.startsWith(dir);
+			});
+			const uncovered = deliverables.filter(d => !covered(d));
+			if (uncovered.length) {
+				throw new Error(`${id}: deliverable(s) not covered by writePaths: ${uncovered.join(", ")}. A declared deliverable is output the task owes; it must live inside the task's own write scope or the task could never produce it. Fix: add the path (or its directory) to writePaths, or drop it from deliverables.`);
+			}
+		}
 		const splitWaiverReason = typeof spec.splitWaiverReason === "string" && spec.splitWaiverReason.trim()
 			? spec.splitWaiverReason.trim()
 			: undefined;
@@ -651,10 +679,17 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 				}
 			}
 		}
+		// Auto-append happens AFTER the granularity guard: machine artifact-existence checks add no
+		// semantic load, so they never consume the 3-AC budget the guard enforces on human criteria.
+		for (const d of deliverables) {
+			const crit = `artifact:${d}`;
+			if (!acceptance.some(a => a.replace(/\s+/g, "").toLowerCase().includes(crit.toLowerCase()))) acceptance.push(crit);
+		}
 		const stage = spec.stage === "draft" ? "draft" : "publish";
 		const initialStatus = stage === "draft" ? "planned" : (spec.status === "queued" ? "queued" : "ready");
 		return { id, title, requestIds: strings(spec.requestIds, "requestIds", true), role,
 			dependsOn: strings(spec.dependsOn, "dependsOn"), readPaths, writePaths, acceptance,
+			...(deliverables.length ? { deliverables } : {}),
 			status: initialStatus as WorkStatus, evidence: [],
 			...(readMode ? { readMode } : {}),
 			...(options.manualDispatch ? {
@@ -1174,6 +1209,21 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 			.filter(x => x.dep?.status !== "done");
 		if (unfinished.length) {
 			throw new Error(`${task.id}: Cannot accept a task with unfinished dependencies: ${unfinished.map(x => `${x.id}(${x.dep?.status ?? "missing"})`).join(", ")}. Complete/accept those dependencies first.`);
+		}
+		// v1.3.1 Stage 2 evidence-driven acceptance gate: when this delivery's machine audit records
+		// a FAIL verdict, accepting done would certify machine evidence that contradicts it. The audit
+		// is computed at delivery ingestion from harness-observed facts, so a FAIL is never provisional
+		// prose — it is a machine-shaped criterion the delivery did not satisfy. Rework the task instead;
+		// if the parent genuinely judges the criterion inapplicable, the honest route is amend/supersede
+		// (changing what was asked), not certifying contrary evidence. Tasks with NO audit (pure prose
+		// acceptance, review tasks, legacy deliveries) keep full parental judgement.
+		if (!isReviewTask(task) && Array.isArray(task.acceptanceAudit) && task.acceptanceAudit.some(line => /^FAIL /.test(line))) {
+			const failedLines = task.acceptanceAudit.filter(line => /^FAIL /.test(line));
+			throw new Error(
+				`${task.id}: acceptance BLOCKED — the delivery's machine audit records FAIL verdict(s); evidence-driven acceptance cannot certify contradicting machine facts:\n` +
+				failedLines.map(l => `  ✗ ${l}`).join("\n") +
+				`\nFix: rework the task (team_tasks update status="ready"/"queued") so the command runs / the artifact is written fresh, or amend/supersede the acceptance criteria if they no longer reflect what was asked. The audit is computed from harness-observed facts, so an override here would certify machine evidence the delivery does not have.`,
+			);
 		}
 	}
 	const replacementIds = raw.replacementIds === undefined ? [] : strings(raw.replacementIds, "replacementIds");
@@ -1809,6 +1859,59 @@ export function verifyExitAssertion(criterion: string, executions: EvidenceExecu
  * assertions additionally require freshness: the target's mtime must be at/after the current
  * attempt's dispatch time (when one is recorded), so pre-existing files never satisfy them.
  */
+/**
+ * v1.3.1: compute the per-criterion machine audit for a delivery, independent of settlement.
+ * Every machine-shaped criterion (file:/artifact:/exit-code) gets one verdict; prose criteria are
+ * skipped here — they are parental judgement, not machine facts. Called at delivery ingestion so
+ * the audit exists BEFORE any acceptance decision, and consumed by autoAcceptTask for settlement.
+ */
+export function computeAcceptanceAudit(
+	criteria: string[],
+	inputs: { executions?: EvidenceExecution[]; cwd?: string; dispatchedAt?: string; worktreePath?: string },
+): AssertionVerdict[] {
+	const executions = inputs.executions ?? [];
+	const verdicts: AssertionVerdict[] = [];
+	for (const crit of criteria) {
+		if (/^(?:file|artifact):/i.test(crit)) {
+			const targetFile = crit.replace(/^(?:file|artifact):\s*/i, "").trim();
+			const resolvedPath = isAbsolute(targetFile)
+				? targetFile
+				: resolve(inputs.worktreePath || inputs.cwd || process.cwd(), targetFile);
+			let verified = false;
+			let detail: string;
+			try {
+				// A directory reports a non-zero size too, so require a regular non-empty file.
+				const st = statSync(resolvedPath);
+				if (!st.isFile() || st.size <= 0) {
+					detail = `${resolvedPath} is missing, empty, or not a regular file`;
+				} else {
+					// v1.3.1 freshness binding: when the attempt's dispatch time is known, the artifact
+					// must have been (re)written during THIS attempt — a pre-existing same-named file
+					// never satisfies the assertion. 2s epsilon covers coarse filesystem timestamps.
+					const dispatchedMs = inputs.dispatchedAt ? Date.parse(inputs.dispatchedAt) : Number.NaN;
+					if (Number.isFinite(dispatchedMs) && st.mtimeMs < dispatchedMs - 2000) {
+						detail = `${resolvedPath} predates this attempt's dispatch (mtime ${new Date(st.mtimeMs).toISOString()} < dispatchedAt ${inputs.dispatchedAt}); pre-existing files never satisfy artifact assertions`;
+					} else {
+						verified = true;
+						detail = `${resolvedPath} exists, non-empty (${st.size} bytes)${Number.isFinite(dispatchedMs) ? ", written within the attempt window" : ""}`;
+					}
+				}
+			} catch {
+				detail = `${resolvedPath} is missing, empty, or not a regular file`;
+			}
+			verdicts.push({ criterion: crit, kind: "file", verified, detail });
+		} else if (EXIT_ASSERTION_RE.test(crit) || /\bexit 0\b/i.test(crit)) {
+			verdicts.push(verifyExitAssertion(crit, executions));
+		}
+	}
+	return verdicts;
+}
+
+/** Render machine verdicts into the auditable PASS/FAIL lines persisted on task.acceptanceAudit. */
+export function acceptanceAuditLines(verdicts: AssertionVerdict[]): string[] {
+	return verdicts.map(v => `${v.verified ? "PASS" : "FAIL"} [${v.kind}] ${v.criterion} — ${v.detail}`);
+}
+
 export function autoAcceptTask(
 	board: WorkLedger,
 	taskId: string,
@@ -1841,54 +1944,20 @@ export function autoAcceptTask(
 	// 5. Concrete item-by-item verification of every required machine assertion.
 	// v1.3.1: every verdict is recorded into task.acceptanceAudit regardless of the outcome,
 	// so a refused settlement is diagnosable from the ledger instead of silently re-reviewing.
-	const executions = task.structuredEvidence?.executions ?? [];
-	const verdicts: AssertionVerdict[] = [];
-	for (const crit of task.acceptance) {
-		// A. File/Artifact assertion: e.g. "file:/path/to/artifact" or "artifact:/path/to/artifact"
-		if (/^(?:file|artifact):/i.test(crit)) {
-			const targetFile = crit.replace(/^(?:file|artifact):\s*/i, "").trim();
-			const resolvedPath = isAbsolute(targetFile)
-				? targetFile
-				: resolve(task.worktreePath || options?.cwd || process.cwd(), targetFile);
-			let verified = false;
-			let detail: string;
-			try {
-				// A directory reports a non-zero size too, so require a regular non-empty file.
-				const st = statSync(resolvedPath);
-				if (!st.isFile() || st.size <= 0) {
-					detail = `${resolvedPath} is missing, empty, or not a regular file`;
-				} else {
-					// v1.3.1 freshness binding: when the attempt's dispatch time is known, the artifact
-					// must have been (re)written during THIS attempt — a pre-existing same-named file
-					// never satisfies the assertion. 2s epsilon covers coarse filesystem timestamps.
-					const dispatchedMs = task.dispatchedAt ? Date.parse(task.dispatchedAt) : Number.NaN;
-					if (Number.isFinite(dispatchedMs) && st.mtimeMs < dispatchedMs - 2000) {
-						detail = `${resolvedPath} predates this attempt's dispatch (mtime ${new Date(st.mtimeMs).toISOString()} < dispatchedAt ${task.dispatchedAt}); pre-existing files never satisfy artifact assertions`;
-					} else {
-						verified = true;
-						detail = `${resolvedPath} exists, non-empty (${st.size} bytes)${Number.isFinite(dispatchedMs) ? ", written within the attempt window" : ""}`;
-					}
-				}
-			} catch {
-				detail = `${resolvedPath} is missing, empty, or not a regular file`;
-			}
-			verdicts.push({ criterion: crit, kind: "file", verified, detail });
-		}
-
-		// B. Exit code assertion: the criterion's OWN command must have been observed exiting 0.
-		else if (EXIT_ASSERTION_RE.test(crit) || /\bexit 0\b/i.test(crit)) {
-			verdicts.push(verifyExitAssertion(crit, executions));
-		}
-
-		if (!verdicts[verdicts.length - 1]?.verified) {
-			task.acceptanceAudit = verdicts.map(v => `${v.verified ? "PASS" : "FAIL"} [${v.kind}] ${v.criterion} — ${v.detail}`);
-			return false;
-		}
+	const verdicts = computeAcceptanceAudit(task.acceptance, {
+		executions: task.structuredEvidence?.executions ?? [],
+		cwd: options?.cwd,
+		dispatchedAt: task.dispatchedAt,
+		worktreePath: task.worktreePath,
+	});
+	if (!verdicts.every(v => v.verified)) {
+		task.acceptanceAudit = acceptanceAuditLines(verdicts);
+		return false;
 	}
 
 	task.status = "done";
 	task.evidence = [...evidence];
-	task.acceptanceAudit = verdicts.map(v => `${v.verified ? "PASS" : "FAIL"} [${v.kind}] ${v.criterion} — ${v.detail}`);
+	task.acceptanceAudit = acceptanceAuditLines(verdicts);
 	task.reason = "Deterministic auto-acceptance verified by machine assertions (criterion-bound, harness-observed)";
 	task.archivedAt = new Date().toISOString();
 	board.revision++;

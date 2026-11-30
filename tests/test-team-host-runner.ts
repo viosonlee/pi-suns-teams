@@ -184,7 +184,7 @@ try {
 
 	await test("spawn: forwarded prompt starts with exact role marker + full profile + brief; idle report completes once", async () => {
 		const { host, options, id } = freshHostSpawn();
-		hostedFile(id, { spawnedBy: "parent-host", assistant: { text: "VERDICT: PASS host", timestamp: Date.now() + 5 } });
+		hostedFile(id, { spawnedBy: "parent-host", assistant: { text: "VERDICT: PASS host", timestamp: Date.now() + 2000 } });
 		host.status = "idle"; host.finalText = "VERDICT: PASS host"; host.messageCount = 3;
 		const completions: ChildCompletion[] = [];
 		const result = await launchHostedSubagent(
@@ -243,7 +243,7 @@ try {
 	await test("quota failure: idle with empty finalText has no errorDetail; disk latest assistant.errorMessage is the literal", async () => {
 		const { host, options, id } = freshHostSpawn();
 		hostedFile(id, { spawnedBy: "parent-host" });
-		appendAssistant(id, { stopReason: "error", errorMessage: "额度不足:US$0.00 < US$0.03", timestamp: Date.now() + 5 });
+		appendAssistant(id, { stopReason: "error", errorMessage: "额度不足:US$0.00 < US$0.03", timestamp: Date.now() + 2000 });
 		// The host scanner may still expose its previous successful answer; disk wins.
 		host.status = "idle"; host.finalText = "OLD SUCCESS"; host.errorDetail = undefined; host.messageCount = 4;
 		const completions: ChildCompletion[] = [];
@@ -261,7 +261,7 @@ try {
 	await test("non-final latest assistant (toolUse/aborted) is never completed from prefatory text", async () => {
 		const toolUse = freshHostSpawn();
 		hostedFile(toolUse.id, { spawnedBy: "parent-host", assistant: {
-			text: "I will run the tests now", stopReason: "toolUse", timestamp: Date.now() + 5,
+			text: "I will run the tests now", stopReason: "toolUse", timestamp: Date.now() + 2000,
 		} });
 		toolUse.host.status = "idle"; toolUse.host.finalText = "I will run the tests now"; toolUse.host.messageCount = 3;
 		const completions: ChildCompletion[] = [];
@@ -277,7 +277,7 @@ try {
 
 		const aborted = freshHostSpawn();
 		hostedFile(aborted.id, { spawnedBy: "parent-host", assistant: {
-			text: "partial answer", stopReason: "aborted", timestamp: Date.now() + 5,
+			text: "partial answer", stopReason: "aborted", timestamp: Date.now() + 2000,
 		} });
 		aborted.host.status = "idle"; aborted.host.finalText = "partial answer"; aborted.host.messageCount = 3;
 		const abortedResult = await getHostedSubagentResult(aborted.id, false, { ...aborted.options, role: "bridges", runId: "run-aborted" });
@@ -459,7 +459,7 @@ try {
 
 	await test("foreground launch waits for a deterministic idle result", async () => {
 		const { host, options, id } = freshHostSpawn();
-		hostedFile(id, { spawnedBy: "parent-host", assistant: { text: "DONE", timestamp: Date.now() + 5 } });
+		hostedFile(id, { spawnedBy: "parent-host", assistant: { text: "DONE", timestamp: Date.now() + 2000 } });
 		host.status = "idle"; host.finalText = "DONE"; host.messageCount = 3;
 		const result = await launchHostedSubagent({ subagent_type: "cameron", prompt: "x", run_in_background: false }, { ...options, waitTimeoutMs: 500 });
 		assert.equal(result.status, "completed");

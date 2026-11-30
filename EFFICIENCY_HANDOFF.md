@@ -2,6 +2,29 @@
 
 確認日 2026-11-30（JST）。対象は `pi-suns-teams` の `main`。実装の比較基準は `7bdd315cd4e61da28955321208b6f382cf525661`（v1.3.0）。
 
+## ✅ v1.3.1 実装完了報告（2026-12-01 追記）
+
+本書の受入条件に対し、第1・第2段階を実装・検証済み（`ff6c78d` + 続くステージ2コミット、**54/54 テストファイル合格**）。
+
+**第1段階（`ff6c78d` v1.3.1 phase 1）— 台帳の正しさ：**
+- **受入条件とコマンドの結びつけ**：終了コードアサーションは「アサーションが指名するコマンドそのもの」がハーネス観測で終了コード 0 を返した場合のみ検証される（`extractAssertionCommand` / `verifyExitAssertion`）。v1.3.0 で再現された誤受理（`git status` の終了 0 が `npm test` を充たす）は恒久的に排除。
+- **last-wins 結果結合**：反復フロー（fail→fix→pass）では最終観測が決定する。pass→fail の退化は不受理。
+- **裸アサーション fail-closed**：`exit code 0`（コマンド不指名）は機械検証不能。プロセス散文（"tests pass with…"）はストップワード検出で拒否。
+- **成果物の新規性結合**：`file:`/`artifact:` は試行ウィンドウ（dispatchedAt 以後の mtime）内の非空ファイルのみ受理。既存 `README.md` での誤受理を排除。
+- **再派遣時の証拠リセット**：`markDispatched` が前試行の structuredEvidence/acceptanceAudit を消去し、陳腐な合格が次試行へ漏洩しない。
+- **Git 回帰の対象指定**：`cmd:git rev-list --left-right --count <base>...<branch> exit code 0` 形式で比較先を明示するよう文書化。
+
+**第2段階 — 証拠駆動受理・产物第一公民・台帳生存性：**
+- **逐条機械監査**：交付取込時に全受入条件の機械 verdict（PASS/FAIL）を `acceptanceAudit` に計算し、完了通知に `[ACCEPTANCE AUDIT]` として内包（exit-batch 相当）。
+- **受理強制**：`team_tasks update status="done"` は FAIL 監査行の存在で**拒否**される。機械事実に反する受理は不可能（amend/supersede による基準変更が唯一の正直な迂回）。
+- **deliverables 第一公民**：`deliverables: ["path"]` 登録で writePaths 被覆を強制検証し、自動で `artifact:` 受入条件を追加。dispatch プロンプトに产物先行指示を注入。
+- **台帳更新消失の根治**：steer/cancel の宿主 IO を「clone→mutate→commit」窓の外（事前フェーズ）に移動。窓内は完全同期になり、並行変更が stale candidate に上書き消失する競合は構造的に不可能（`tests/test-team-v131-ledger-liveness.ts` で構造契約を固定）。
+- **承認/steer の連携**：steer は証拠行 `[STEER]` を台帳に記録し、native 子には次回 resume/rework 派遣で配信（既存機構を維持・検証）。
+
+**テスト基盤の健全化**：ホスト負荷で不安定だった 2 件を修正——スケジューラ計測を絶対 ms 閾値から負荷不変の倍板スケーリング比（<8x、実測 3-4x）へ、host-runner fixture の 5ms 時刻マージンを 2s へ（いずれも v1.3.0 基線でも再現する既存の flaky）。
+
+**残存（第3段階、未着手）**：定型実行手順の再試行可能スクリプト化、別環境への引継ぎ証拠の到達性検証、成果物 SHA 固定起点の依存関係、前後比較計測（割当→受理時間・無効呼出数・介入数）に基づく子セッション再利用既定値の決定。
+
 ## 原案
 
 親セッションは要求の解釈、作業分解、設計上の判断、最終受理を担当する。プラグインは割り当て、実行の観測、証拠の照合、台帳更新、後続タスクの解放を担当する。評価指標は割り当てから受理までの時間、進展のないツール呼び出し数、ユーザー介入数。同等の受理品質を前提に比較する。
