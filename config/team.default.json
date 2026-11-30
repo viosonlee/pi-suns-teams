@@ -16,6 +16,7 @@
   "bashMaxTimeoutSeconds": 900,
   "parentSoloWork": "delegated",
   "autoWorktreeOnConflict": true,
+  "parentScoutQuota": 3,
   "agentWaitTimeoutSeconds": 600,
   "autoGcChildSessions": true,
   "gcReviewerCooldownMinutes": 60,

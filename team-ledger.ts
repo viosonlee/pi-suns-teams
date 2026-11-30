@@ -393,6 +393,110 @@ export interface AddTasksOptions {
 	manualDispatch?: boolean;
 	manualDispatchReason?: string;
 }
+
+/**
+ * Is a `splitWaiverReason` substantive enough to justify an indivisible task?
+ *
+ * A bare `"x"` used to waive every granularity guard, which let the parent keep giant multi-file
+ * bundles. A real waiver must name the concrete shared file/symbol that makes splitting impossible.
+ */
+export function isSubstantiveWaiver(reason: string | undefined | null): boolean {
+	const value = (reason ?? "").trim();
+	if (value.length < 40) return false;
+	if (/^(?:x|n\/?a|none|nope|not needed|needed|required|todo|tbd|indivisible|same file)\.?$/i.test(value)) return false;
+	// A concrete anchor: a path segment, a file extension, a call, or a CamelCase symbol.
+	const hasPath = /[\w.-]+\/[\w.-/]+/.test(value) || /\.[a-z]{1,5}\b/i.test(value);
+	const hasSymbol = /[a-z_$][\w$]*\s*\(/.test(value) || /\b[A-Z][a-z0-9]+[A-Z]\w*\b/.test(value);
+	return hasPath || hasSymbol;
+}
+
+export interface SuggestedSplitTask {
+	title: string;
+	role: string;
+	writePaths: string[];
+	acceptance: string[];
+}
+
+/**
+ * Deterministic copy-pasteable split proposal for an over-coarse task spec.
+ *
+ * The granularity guards used to only say "split it"; the parent then guessed and produced a
+ * W-66 -> W-73 chained dead task. Returning concrete JSON turns the error into an action.
+ */
+export function suggestTaskSplit(spec: {
+	title?: unknown;
+	role?: unknown;
+	writePaths?: unknown;
+	acceptance?: unknown;
+}): { reason: string; tasks: SuggestedSplitTask[] } | undefined {
+	const title = typeof spec.title === "string" && spec.title.trim() ? spec.title.trim() : "task";
+	const role = typeof spec.role === "string" && spec.role.trim() ? spec.role.trim() : "bridges";
+	const acceptanceRaw = Array.isArray(spec.acceptance) ? spec.acceptance.filter((a): a is string => typeof a === "string" && a.trim().length > 0).map(a => a.trim()) : [];
+	const writePaths = Array.isArray(spec.writePaths) ? spec.writePaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(p => p.trim()) : [];
+	const acceptanceChunks = (perTask: number): string[][] => {
+		const chunks: string[][] = [];
+		for (let i = 0; i < acceptanceRaw.length; i += perTask) chunks.push(acceptanceRaw.slice(i, i + perTask));
+		return chunks;
+	};
+	const finish = (parts: SuggestedSplitTask[], reason: string) => {
+		if (parts.length < 2) return undefined;
+		return {
+			reason,
+			tasks: [...parts, { title: `${title} (integration)`, role: "bridges", writePaths: [], acceptance: ["all parts merged and the full suite passes (exit code 0)"] }],
+		};
+	};
+
+	if (writePaths.length >= 6) {
+		const groups: string[][] = [];
+		for (let i = 0; i < writePaths.length; i += 3) groups.push(writePaths.slice(i, i + 3));
+		const acs = acceptanceRaw.length > 3 ? acceptanceChunks(Math.max(1, Math.ceil(acceptanceRaw.length / groups.length))) : [acceptanceRaw];
+		const parts = groups.map((paths, index) => ({
+			title: `${title} (part ${index + 1}/${groups.length})`,
+			role,
+			writePaths: paths,
+			acceptance: (acs[index] ?? acceptanceRaw).slice(0, 3),
+		}));
+		return finish(parts, `${writePaths.length} writePaths exceed the 3-file slice limit; chunked into ${groups.length} parallel parts of <=3 files.`);
+	}
+
+	const dirKey = (path: string): string => {
+		const parts = String(path).replace(/\\/g, "/").split("/").filter(Boolean);
+		return parts.length >= 2 ? parts[parts.length - 2]! : "(root)";
+	};
+	const dirs = [...new Set(writePaths.map(dirKey))];
+	if (writePaths.length >= 2 && dirs.length >= 2) {
+		const parts = dirs.map((dir, index) => ({
+			title: `${title} (part ${index + 1}/${dirs.length}, ${dir})`,
+			role,
+			writePaths: writePaths.filter(path => dirKey(path) === dir),
+			acceptance: acceptanceRaw.length <= 3 ? acceptanceRaw : acceptanceRaw.slice(0, 3),
+		}));
+		return finish(parts, `writePaths span ${dirs.length} directories (${dirs.join(", ")}); grouped one task per directory.`);
+	}
+
+	if (acceptanceRaw.length > 3) {
+		const chunks = acceptanceChunks(2);
+		const parts = chunks.map((acs, index) => ({
+			title: `${title} (part ${index + 1}/${chunks.length})`,
+			role,
+			writePaths,
+			acceptance: acs,
+		}));
+		const note = writePaths.length >= 1
+			? ` ${acceptanceRaw.length} acceptance criteria exceed the 3-AC limit and every part touches the same files (${writePaths.join(", ")}): run these parts serially, or isolate each part in its own worktree.`
+			: "";
+		return finish(parts, `${acceptanceRaw.length} acceptance criteria exceed the 3-AC limit; chunked 2 ACs per part.${note}`);
+	}
+
+	return undefined;
+}
+
+/** Render a copy-pasteable split proposal appended to a granularity error. */
+function splitProposalHint(spec: { title?: unknown; role?: unknown; writePaths?: unknown; acceptance?: unknown }): string {
+	const proposal = suggestTaskSplit(spec);
+	if (!proposal) return "";
+	return `\n\nAuto-split proposal (copy-paste into team_tasks add):\n${JSON.stringify(proposal.tasks, null, 2)}\nWhy: ${proposal.reason}\nRegister the parts first, then set the integration task's dependsOn to their W-* ids.`;
+}
 export function addTasks(board: WorkLedger, values: unknown, cwd: string, options: AddTasksOptions = {}): WorkTask[] {
 	if (!Array.isArray(values) || values.length === 0) throw new Error("tasks must be a nonempty array.");
 	let next = board.nextTask;
@@ -425,6 +529,10 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 		const splitWaiverReason = typeof spec.splitWaiverReason === "string" && spec.splitWaiverReason.trim()
 			? spec.splitWaiverReason.trim()
 			: undefined;
+		if (splitWaiverReason && !isSubstantiveWaiver(splitWaiverReason)) {
+			throw new Error(`${id}: splitWaiverReason is too vague ("${splitWaiverReason.slice(0, 80)}"). It must name the concrete shared file/symbol that makes splitting impossible (>=40 chars, e.g. "both halves rewrite the single createSession() state machine in team-ledger.ts").`);
+		}
+		const splitSpec = { title, role, writePaths, acceptance };
 		const isGranularityExempt =
 			id.startsWith("W-rev-")
 			|| Boolean(spec.parentTaskId)
@@ -433,7 +541,7 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 			|| /\b(?:integrate|integration|merge|release|reconcile)\b/i.test(`${id} ${title}`);
 		if (!isGranularityExempt) {
 			if (acceptance.length > 3) {
-				throw new Error(`${id}: task is too coarse (${acceptance.length} acceptance criteria; max 3 without splitWaiverReason). Giant multi-AC bundles trigger repeated reworks and stall concurrency. Split into focused 1-3 AC micro-tasks per file/slice, dispatch a fast read-only bridges scout first if exact files are unknown, or pass splitWaiverReason only if strictly indivisible.`);
+				throw new Error(`${id}: task is too coarse (${acceptance.length} acceptance criteria; max 3 without splitWaiverReason). Giant multi-AC bundles trigger repeated reworks and stall concurrency. Split into focused 1-3 AC micro-tasks per file/slice, dispatch a fast read-only bridges scout first if exact files are unknown, or pass splitWaiverReason only if strictly indivisible.${splitProposalHint(splitSpec)}`);
 			}
 			const rawList = Array.isArray(rawWritePaths)
 				? rawWritePaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(p => p.trim())
@@ -442,10 +550,10 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 			const hasTestDir = rawDirs.some(d => /(?:^|[\\/])(?:__)?tests?(?:[\\/]|$)|specs?[\\/]/i.test(d));
 			const hasNonTestWrite = rawList.some(p => !/(?:^|[\\/])(?:__)?tests?(?:[\\/]|$)|specs?[\\/]/i.test(p));
 			if (rawDirs.length >= 2 || (hasTestDir && hasNonTestWrite && (role === "booker" || role === "bridges"))) {
-				throw new Error(`${id}: avoid broad multi-directory locks or bundling source code with a generic tests/ directory (${rawDirs.join(", ")}). Use concrete file paths, split tests into a separate ayton task with exact test filenames (not tests/), or isolate independent worktrees (pass splitWaiverReason only if strictly indivisible).`);
+				throw new Error(`${id}: avoid broad multi-directory locks or bundling source code with a generic tests/ directory (${rawDirs.join(", ")}). Use concrete file paths, split tests into a separate ayton task with exact test filenames (not tests/), or isolate independent worktrees (pass splitWaiverReason only if strictly indivisible).${splitProposalHint(splitSpec)}`);
 			}
 			if (writePaths.length >= 6) {
-				throw new Error(`${id}: too many writePaths (${writePaths.length}) in one task. Split into smaller parallel 1-3 file slices (scout exact files first with read-only bridges if needed), or pass splitWaiverReason if strictly indivisible.`);
+				throw new Error(`${id}: too many writePaths (${writePaths.length}) in one task. Split into smaller parallel 1-3 file slices (scout exact files first with read-only bridges if needed), or pass splitWaiverReason if strictly indivisible.${splitProposalHint(splitSpec)}`);
 			}
 			const rawWorktreePath = typeof spec.worktreePath === "string" && spec.worktreePath.trim() ? resolve(cwd, spec.worktreePath.trim()) : undefined;
 			const isSeparateWorktree = isolation === "worktree" || Boolean(rawWorktreePath && rawWorktreePath !== resolve(cwd));
@@ -1098,6 +1206,36 @@ export function completionBlockers(board: WorkLedger): string[] {
 // Batch 2 §2.3: open Q-* requests with ZERO non-terminal covering tasks. The old `unassigned` warning
 // only fired when the ENTIRE board had zero tasks — the parent could obsess over one chain and silently
 // starve independent requests. This list is surfaced at the top of every ledger prompt.
+/** Stable digest for one (uncovered request set, running count) observation. */
+export function trickleGateDigest(uncoveredIds: string[], runningCount: number): string {
+	return `${[...uncoveredIds].sort().join("|")}:${runningCount}`;
+}
+
+/**
+ * Anti-trickle gate: the parent may not quietly fall asleep while user requests still have no owning
+ * task and at most one task runs (that is serialised work that could be parallel).
+ *
+ * Warns exactly ONCE per observation so a genuine dependency or human decision can never deadlock the
+ * session: the second identical call passes. Drain mode and existing ready/blocked work are exempt.
+ */
+export function shouldWarnTrickle(input: {
+	draining: boolean;
+	runningCount: number;
+	uncoveredIds: string[];
+	blockerCount: number;
+	readyCount: number;
+	lastDigest: string;
+}): { warn: boolean; digest: string } {
+	const digest = trickleGateDigest(input.uncoveredIds, input.runningCount);
+	const warn = !input.draining
+		&& input.blockerCount === 0
+		&& input.readyCount === 0
+		&& input.runningCount <= 1
+		&& input.uncoveredIds.length > 0
+		&& digest !== input.lastDigest;
+	return { warn, digest };
+}
+
 export function uncoveredRequests(board: WorkLedger): WorkRequest[] {
 	const openTasks = board.tasks.filter(t => !terminalWork(t.status));
 	// rework-R4(orphans): only USER requests belong here. Internally generated goal requests are

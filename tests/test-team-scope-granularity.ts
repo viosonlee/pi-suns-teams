@@ -276,7 +276,7 @@ test('rejects pure doc/checklist worktree isolation without waiver, allows share
 	);
 	assert.doesNotThrow(() => add([
 		{ id: 'W-doc-shared', role: 'cameron', writePaths: ['docs/checklist.md'] },
-		{ id: 'W-doc-waived', role: 'cameron', writePaths: ['docs/other.md'], isolation: 'worktree', worktreePath: '/repo-worktrees/doc-waived', splitWaiverReason: 'explicit branch snapshot requested' },
+		{ id: 'W-doc-waived', role: 'cameron', writePaths: ['docs/other.md'], isolation: 'worktree', worktreePath: '/repo-worktrees/doc-waived', splitWaiverReason: 'explicit branch snapshot of README.md requested before the docs/other.md rewrite lands' },
 	]));
 });
 
@@ -293,7 +293,7 @@ test('caps active concurrent extra worktrees at 5 without blocking normal shared
 		/Too many concurrent isolated worktrees/i,
 	);
 	assert.doesNotThrow(() => add([{ id: 'W-shared-ok', writePaths: ['src/shared-ok.ts'] }]), 'normal shared-workspace tasks are unaffected by extra-worktree cap');
-	assert.doesNotThrow(() => add([{ id: 'W-wt-6-waived', writePaths: ['src/f6.ts'], isolation: 'worktree', worktreePath: '/repo-worktrees/wt-6', splitWaiverReason: 'unavoidable 6th collision' }]));
+	assert.doesNotThrow(() => add([{ id: 'W-wt-6-waived', writePaths: ['src/f6.ts'], isolation: 'worktree', worktreePath: '/repo-worktrees/wt-6', splitWaiverReason: 'unavoidable 6th collision on the single worktree registry entry in team-worktree.ts' }]));
 });
 
 console.log(`\nW-120 scope granularity matrix: ${passed} passed`);

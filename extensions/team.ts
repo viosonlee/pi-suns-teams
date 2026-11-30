@@ -26,7 +26,7 @@ import {
 	reviewDispatchOwnershipProblem, setManualDispatchHold, releaseManualDispatchHold,
 	isMetadataSettlementTransition, decideCancelAction, validateSteerTarget, amendTask, formatHolderRejection, preserveManualDispatchOnReadyReturn, decideReviewPolicy,
 	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, REPORT_INLINE_CLIP,
-	humanTaskLabel, buildUserDecisionCard,
+	humanTaskLabel, buildUserDecisionCard, uncoveredRequests, shouldWarnTrickle,
 	type WorkTask, type WorkLedger,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
@@ -210,6 +210,12 @@ export interface TeamConfig {
 	parentSoloWork: "delegated" | "allow";
 	/** Isolate writable same-file contenders automatically; external resource locks remain exclusive. */
 	autoWorktreeOnConflict: boolean;
+	/**
+	 * Light-scout budget for the parent before it registers tasks: how many read/grep/find/ls probes
+	 * (and read-only bash probes) it may run in one turn to pin down exact file paths. 0 disables the
+	 * cap entirely. Deep reading and build/test execution stay delegated regardless of this value.
+	 */
+	parentScoutQuota: number;
 	/** 前台 Agent 调用未指定 wait_timeout 时注入、且作为硬上限的秒数。 */
 	agentWaitTimeoutSeconds: number;
 	/** 自动将已终结且过冷静期的子会话归档移出 sessions/（移至 sessions-archive/，不硬删）。 */
@@ -356,6 +362,7 @@ export function defaultConfig(): TeamConfig {
 		bashMaxTimeoutSeconds: 900,
 		parentSoloWork: "delegated",
 		autoWorktreeOnConflict: true,
+		parentScoutQuota: 3,
 		agentWaitTimeoutSeconds: 600,
 		autoGcChildSessions: true,
 		gcReviewerCooldownMinutes: 60,
@@ -420,6 +427,41 @@ export function agentDir(): string {
 export const PARENT_WRITE_TOOLS = [
 	"edit", "write", "file_edit", "file_write", "apply_patch", "multi_edit", "str_replace_editor", "notebook_edit",
 ];
+
+/**
+ * Light-scout tools the parent may use a bounded number of times per turn to pin down exact file paths.
+ * A flat "never look at code" rule only made the parent guess paths and produce {@code W-66 -> W-73}
+ * chained dead tasks, so locating probes are now explicitly allowed under a small quota.
+ */
+export const PARENT_SCOUT_TOOLS = ["read", "grep", "find", "ls", "glob"];
+/** A light scout skims a file; it does not read a whole one. */
+export const PARENT_SCOUT_READ_LIMIT = 120;
+/** Read-only bash probes count against the same scout quota. */
+export const PARENT_SCOUT_BASH_PROBE = /^\s*(?:rg|grep|find|ls|cat\s+\S+\s*\|\s*head|head|wc|git\s+(?:ls-files|grep|show\s+--stat))\b/;
+const PARENT_BUILD_COMMAND = /(?:^|[\s;&|(])(?:npm|pnpm|yarn|npx|make|cargo|pytest|vitest|jest)\b|\bgo\s+test\b|\bbwrap\b/;
+
+/** Does this parent bash command run a build/test suite (delegated work), rather than a locating probe? */
+export function isParentBuildCommand(command: string): boolean {
+	const value = (command ?? "").trim();
+	if (!value) return false;
+	if (PARENT_SCOUT_BASH_PROBE.test(value)) return false;
+	return PARENT_BUILD_COMMAND.test(value);
+}
+
+/**
+ * Pure light-scout quota decision. `quota <= 0` disables the cap entirely.
+ * `used` is the count BEFORE this probe; the returned `used` is what the caller must persist.
+ */
+export function scoutQuotaDecision(input: { quota: number; used: number }): { block: boolean; used: number; reason?: string } {
+	if (input.quota <= 0) return { block: false, used: input.used };
+	if (input.used >= input.quota) return { block: true, used: input.used, reason: parentScoutQuotaReason(input.quota) };
+	return { block: false, used: input.used + 1 };
+}
+
+/** Actionable message for an exhausted parent light-scout quota (no internal ids, direct next step). */
+export function parentScoutQuotaReason(quota: number): string {
+	return `Parent light-scout quota reached (${quota}/turn). By now you have enough to name exact files: register the tasks now with concrete writePaths (3-10 disjoint file-scoped tasks, 1-3 ACs each) and dispatch them in parallel. For deeper investigation dispatch a read-only bridges scout (declaredReadOnly: true) instead — deep reading in the orchestrator defeats delegation.`;
+}
 
 /**
  * Pure policy predicate: may the parent session mutate workspace files right now?
@@ -646,6 +688,7 @@ export function mergeConfig(base: TeamConfig, raw: unknown): TeamConfig {
 	num("gcWorkerCooldownMinutes", 30);
 	if (typeof src.autoGcChildSessions === "boolean") out.autoGcChildSessions = src.autoGcChildSessions;
 	if (typeof src.autoWorktreeOnConflict === "boolean") out.autoWorktreeOnConflict = src.autoWorktreeOnConflict;
+	num("parentScoutQuota", 0);
 	if (typeof src.defaultEnabled === "boolean") out.defaultEnabled = src.defaultEnabled;
 	if (src.defaultMode === "economy" || src.defaultMode === "strict" || src.defaultMode === "standard") out.defaultMode = src.defaultMode;
 	if (src.mainModelPolicy === "preserve" || src.mainModelPolicy === "mode") out.mainModelPolicy = src.mainModelPolicy;
@@ -1829,7 +1872,7 @@ export function buildPolicy(mode: Mode, cfg: TeamConfig): string {
 	const common = [
 		"## Head-Coach & Point-God CP Team Workflow (2021 Suns Roster)",
 		`Current workload policy label: ${mode}. Economy and strict are legacy labels; quality, throughput, and autonomous execution always take priority.`,
-		"The main session is the Head Coach (orchestrator parent): stay on the sideline and do NOT play on the court (never code inline, investigate codebases, run search/bash diagnostics/builds/tests, or do deep line-by-line code review yourself via bash/read/grep/spawn_subsession/codemode). Own user intent analysis, requirement decomposition into W-* ledger deliverables, dependency/write-set DAG, rolling 20-slot Agent dispatch, blocker arbitration, verifying child evidence, and recording team_goal.",
+		"The main session is the Head Coach (orchestrator parent): own user intent analysis, requirement decomposition into W-* ledger deliverables, dependency/write-set DAG, rolling 20-slot Agent dispatch, blocker arbitration, verifying child evidence, and recording team_goal. Three-tier sideline rule — (a) ALLOWED: up to " + String(cfg.parentScoutQuota > 0 ? cfg.parentScoutQuota : "unlimited") + " light locating probes per turn (read with a small line limit, grep, find, ls) purely to turn the user's request into exact file paths; (b) FORBIDDEN: deep line-by-line code reading, running builds/tests/suites, and long diagnostics — those belong to the dispatched children; (c) REQUIRED: the moment exact paths are known, register 3-10 disjoint file-scoped tasks and dispatch them in parallel instead of trickling one task at a time.",
 		"The five specialized child roles are:",
 		"- cp (Chris Paul — Independent Reviewer & Arbiter): SOLE default independent reviewer (W-rev-*), global architecture/user-scope authority advisor and major technical arbiter, and code reviewer. Runs strictly read-only (read, grep, find, ls, plus kernel bwrap read-only bash for git diff/log/evidence checks). Multiple cp instances may review independent tasks in parallel. If cp hits real provider/tool unavailability or quota errors, the parent falls back cleanly without stalling the goal.",
 		"- booker (Devin Booker — Scorer): High-difficulty/high-risk implementation (complex, cross-module, concurrency, protocol, performance, tough unresolved root-cause fixes) and bounded local technical decisions. Directly eligible with no prerequisite failure count or module-count threshold. Do NOT route routine builds, deployments, or physical/automated tests to booker.",
@@ -3959,6 +4002,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	const syncConsumedCompletions = new Set<string>();
 	const sentCompletionNotices = new Set<string>();
 	let yieldedBlockerWarnedDigest = "";
+	/** Batch Phase-B: one-shot digest for the anti-trickle gate (same uncovered set warns exactly once). */
+	let yieldedTrickleWarnedDigest = "";
+	/** Parent light-scout probes used in the current turn; reset on every before_agent_start. */
+	let parentScoutUsed = 0;
 	function isHostedFinishedOnDisk(sessionId: string): boolean {
 		const live = board().tasks.find(t => t.sessionId === sessionId && (t.status === "running" || t.status === "uncertain"));
 		const currentCtx = ctxStore.current;
@@ -4049,6 +4096,26 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					return {
 						block: true,
 						reason: `Cannot quietly yield_to_subsessions while ${blockers.length} blocked/uncertain/failed task(s) need action or user escalation: ${summary}${extra}. Resolve/reconcile/split worktrees for what can move now, OR report these exact blockers and needed decisions directly to the user in your message BEFORE yielding.`,
+					};
+				}
+			}
+			// Phase-B anti-trickle: one running task while user requests still have no owning task means
+			// the parent serialised work that could be parallel. Warn ONCE per uncovered set, then allow
+			// the yield so a genuine dependency or human decision can never deadlock the session.
+			if (!state.draining && blockers.length === 0 && ready.length === 0) {
+				const runningCount = board().tasks.filter(t => t.status === "running").length;
+				const uncovered = uncoveredRequests(board());
+				const trickle = shouldWarnTrickle({ draining: state.draining, runningCount, uncoveredIds: uncovered.map(r => r.id), blockerCount: blockers.length, readyCount: ready.length, lastDigest: yieldedTrickleWarnedDigest });
+				if (trickle.warn) {
+					yieldedTrickleWarnedDigest = trickle.digest;
+					const sample = uncovered.slice(0, 4).map(r => `「${r.text.replace(/\s+/g, " ").trim().slice(0, 60)}」`).join("、");
+					const extra = uncovered.length > 4 ? ` 等 ${uncovered.length} 条` : "";
+					const lead = runningCount === 0
+						? `No task is running while ${uncovered.length} request(s) still have no owning task: ${sample}${extra}.`
+						: `Only ${runningCount} task running while ${uncovered.length} request(s) still have no owning task: ${sample}${extra}.`;
+					return {
+						block: true,
+						reason: `${lead} Running work one slice at a time serialises what could run in parallel. Decompose the remaining requests into independent file-scoped W-* tasks (concrete writePaths, 1-3 ACs each) and dispatch them now. If those requests genuinely depend on the running work, call yield_to_subsessions again to proceed.`,
 					};
 				}
 			}
@@ -5187,6 +5254,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		sentCompletionNotices.clear();
 		hostedProbedStamps.clear();
 		yieldedBlockerWarnedDigest = "";
+		yieldedTrickleWarnedDigest = "";
+		parentScoutUsed = 0;
 		restoreFromSession(ctx); loadRecoveredKeys(activeEntries(ctx)); loadLeases(ctx);
 		if (state.enabled && !isSubagentSession && !state.ledger) { board(); persist(); }
 		setStatusText(ctx);
@@ -5204,6 +5273,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!isSubagentSession) syncLiveRoleConfig(ctx, { persistIfChanged: state.enabled });
 		if (!state.enabled || isSubagentSession) return;
+		parentScoutUsed = 0;
 		// RPC/SDK prompts can bypass input; internal goal kickoff is already registered.
 		if (typeof event.prompt === "string" && event.prompt.trim()) {
 			const ledger = board();
@@ -5409,10 +5479,33 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		if (toolName === "bash") {
 			if (!state.enabled) return;
 			enforceBashTimeout(event.input as Record<string, unknown>, cfg.bashTimeoutSeconds, cfg.bashMaxTimeoutSeconds);
+			const rawCommand = typeof (event.input as Record<string, unknown>)?.command === "string" ? String((event.input as Record<string, unknown>).command) : "";
+			if (rawCommand && isParentBuildCommand(rawCommand) && cfg.parentSoloWork === "delegated" && process.env.PI_TEAMS_ALLOW_PARENT_BUILDS !== "1") {
+				return {
+					block: true,
+					reason: "Parent must not run builds or test suites while team mode is on (parentSoloWork=delegated): builds/tests/regressions belong to the dispatched children. Dispatch the verification to ayton (tests) or cameron (build/packaging) and read their evidence instead. Set parentSoloWork=\"allow\" (or PI_TEAMS_ALLOW_PARENT_BUILDS=1) only for a deliberate exception.",
+				};
+			}
+			if (rawCommand && PARENT_SCOUT_BASH_PROBE.test(rawCommand)) {
+				const decision = scoutQuotaDecision({ quota: cfg.parentScoutQuota, used: parentScoutUsed });
+				if (decision.block) return { block: true, reason: decision.reason! };
+				parentScoutUsed = decision.used;
+			}
 			return;
 		}
 
 		if (!state.enabled) return;
+		if (PARENT_SCOUT_TOOLS.includes(toolName)) {
+			const decision = scoutQuotaDecision({ quota: cfg.parentScoutQuota, used: parentScoutUsed });
+			if (decision.block) return { block: true, reason: decision.reason! };
+			parentScoutUsed = decision.used;
+			// Light scouting means skimming, not reading whole files: clamp the read window.
+			if (toolName === "read" && event.input && typeof event.input === "object") {
+				const scoutInput = event.input as Record<string, unknown>;
+				const requested = typeof scoutInput.limit === "number" ? scoutInput.limit : undefined;
+				if (requested === undefined || requested > PARENT_SCOUT_READ_LIMIT) scoutInput.limit = PARENT_SCOUT_READ_LIMIT;
+			}
+		}
 		refreshNativeNotifications(ctx);
 		// Phase A 交付 3: hard brake on human-facing questions that cite bare internal ids or lack context.
 		const humanGuard = humanQuestionGuard(toolName, event.input as Record<string, unknown> | undefined, board());

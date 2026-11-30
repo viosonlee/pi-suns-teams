@@ -30,7 +30,7 @@ function fixture(cwd = "/repo") {
 	const q = addRequest(b, "audit regression", "audit:1");
 	const add = (specs: any[]) => addTasks(b, specs.map(s => ({
 		title: s.id, role: "bridges", requestIds: [q.id], dependsOn: [], readPaths: [],
-		writePaths: [], acceptance: ["audit assertion"], splitWaiverReason: "audit",
+		writePaths: [], acceptance: ["audit assertion"], splitWaiverReason: "single audit assertion evaluated against the one recordAudit() entry point in team-ledger.ts",
 		...s,
 	})), cwd);
 	return { b, q, add };

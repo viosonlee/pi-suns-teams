@@ -179,7 +179,7 @@ test('R2: compact ledger prompt caps acceptance to short references with remaind
 		id: 'W-1', title: 'big acceptance', role: 'bridges', requestIds: [req.id],
 		dependsOn: [], readPaths: ['/repo/src'], writePaths: ['/repo/src/x.ts'],
 		acceptance: longCriteria,
-		splitWaiverReason: 'test needs verbose acceptance payload',
+		splitWaiverReason: 'the whole payload must land in one structuredEvidence revision inside prunableReportArtifacts() in team-ledger.ts',
 	}], '/repo');
 	const full = ledgerPrompt(board, 20, []);
 	const compact = ledgerPrompt(board, 20, [], { compact: true });
