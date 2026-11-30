@@ -235,6 +235,38 @@ await test("humanQuestionGuard: well-formed ask_user with full detail → ALLOWE
 	assert.equal(guard, undefined, guard?.reason);
 });
 
+await test("humanQuestionGuard: machine option.value holding an internal id → ALLOWED (only user-facing text is scanned)", () => {
+	const { board } = fixture();
+	const guard = humanQuestionGuard("ask_user", {
+		questions: [{
+			id: "W-12",
+			question: "JWT 中间件这条线先收口还是先等会话改造？",
+			detail: LONG_DETAIL,
+			options: [
+				{ label: "先收口 JWT", value: "W-12", detail: "JWT 中间件已经通过验证，先合入可立即释放一个并行槽位" },
+				{ label: "先等会话改造", value: "W-13", detail: "等会话改造完成后再统一验证，但会多占用一个并行槽位" },
+			],
+		}],
+	}, board);
+	assert.equal(guard, undefined, `machine values must not be scanned: ${guard?.reason}`);
+});
+
+await test("humanQuestionGuard: bare internal id inside an option LABEL → block", () => {
+	const { board } = fixture();
+	const guard = humanQuestionGuard("ask_user", {
+		questions: [{
+			question: "下一步先做哪个？",
+			detail: LONG_DETAIL,
+			options: [
+				{ label: "先做 W-99", value: "a", detail: "选它就会先推进这条线，其他线保持等待" },
+				{ label: "先做 W-100", value: "b", detail: "选它会先推进另一条线，回滚成本较高" },
+			],
+		}],
+	}, board);
+	assert.ok(guard);
+	assert.ok(/not found in the ledger/.test(guard!.reason), guard!.reason);
+});
+
 await test("humanQuestionGuard: options without any detail → block", () => {
 	const { board } = fixture();
 	const guard = humanQuestionGuard("ask_user", {

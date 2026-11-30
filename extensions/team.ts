@@ -455,13 +455,35 @@ export function humanizeNextTaskEntry(entry: string, ledger?: WorkLedger): strin
 	return task ? humanTaskLabel(task) : entry;
 }
 
-/** Recursively collect every string value of a tool input payload (bounded depth). */
-function collectInputStrings(value: unknown, out: string[] = [], depth = 0): string[] {
-	if (depth > 6) return out;
-	if (typeof value === "string") { out.push(value); return out; }
-	if (Array.isArray(value)) { for (const item of value) collectInputStrings(item, out, depth + 1); return out; }
-	if (value && typeof value === "object") for (const item of Object.values(value as Record<string, unknown>)) collectInputStrings(item, out, depth + 1);
-	return out;
+/**
+ * Collect ONLY the user-facing text of a human question payload.
+ * Machine fields (`options[].value`, question `id`) are deliberately excluded: a stable machine value such as
+ * `value: "W-12"` is never shown to the user, so flagging it would block a perfectly readable question.
+ */
+function humanFacingQuestionText(tool: string, input: Record<string, unknown> | undefined): string {
+	const parts: string[] = [];
+	const push = (value: unknown): void => {
+		if (typeof value === "string" && value.trim().length > 0) parts.push(value);
+	};
+	if (tool === "request_human_intervention") {
+		push(input?.reason);
+		push(input?.message);
+		push(input?.detail);
+		return parts.join("\n");
+	}
+	const questions = Array.isArray(input?.questions) ? (input!.questions as Array<Record<string, unknown>>) : [];
+	for (const question of questions) {
+		if (!question || typeof question !== "object") continue;
+		push(question.question);
+		push(question.detail);
+		const options = Array.isArray(question.options) ? (question.options as Array<Record<string, unknown>>) : [];
+		for (const option of options) {
+			if (!option || typeof option !== "object") continue;
+			push(option.label);
+			push(option.detail);
+		}
+	}
+	return parts.join("\n");
 }
 
 const HUMAN_QUESTION_TOOLS = ["ask_user", "request_human_intervention"];
@@ -475,7 +497,7 @@ const INTERNAL_ID_SOURCE = "\\b((?:W-rev-\\d+|W-\\d+|Q-\\d+|D-\\d+|del_[a-z0-9_]
 export function humanQuestionGuard(toolName: string, input: Record<string, unknown> | undefined, ledger: WorkLedger): { block: true; reason: string } | undefined {
 	const tool = String(toolName);
 	if (!HUMAN_QUESTION_TOOLS.includes(tool)) return undefined;
-	const questionText = collectInputStrings(input).join("\n");
+	const questionText = humanFacingQuestionText(tool, input);
 
 	// A) Bare internal ids: every cited id must be accompanied by its human title / file names.
 	const violations: string[] = [];
