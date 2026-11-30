@@ -57,6 +57,10 @@ export interface ChildCompletion {
 	logFile?: string;
 	/** Authenticated, completed bash calls from the hosted attempt, for evidence audit. */
 	observedCommands?: string[];
+	/** Authenticated failed (isError) bash calls from the hosted attempt. */
+	observedFailedCommands?: string[];
+	/** v1.3.1: ordered per-execution outcomes for criterion-bound acceptance. */
+	observedExecutions?: Array<{ command: string; exitCode: number }>;
 }
 
 export interface NativeRunnerOptions {

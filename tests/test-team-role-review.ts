@@ -30,9 +30,13 @@ const setup = (role = "ayton", fields: Record<string, unknown> = {}) => {
 	task.status = "reported"; task.runId = "run-1"; task.sessionId = "session-1"; task.dispatchedAt = "2026-01-01T00:00:00.000Z";
 	return { board, task, successor };
 };
-/** Deterministic fixture: every acceptance criterion is a machine assertion. */
-const deterministicSetup = (fields: Record<string, unknown> = {}, role = "booker") =>
-	setup(role, { reviewTier: "deterministic", autoAccept: true, acceptance: [`file:${artifact}`, "exit code 0"], ...fields });
+/** Deterministic fixture: every acceptance criterion is a machine assertion, and v1.3.1 the exit
+ * criterion names its command while the harness has observed that command exiting 0. */
+const deterministicSetup = (fields: Record<string, unknown> = {}, role = "booker") => {
+	const f = setup(role, { reviewTier: "deterministic", autoAccept: true, acceptance: [`file:${artifact}`, "`npm test` exits with code 0"], ...fields });
+	if (!fields.acceptance) f.task.structuredEvidence = { commands: [], artifacts: [], executions: [{ command: "npm test", exitCode: 0 }], sourceLength: 1, extractedAt: "T" };
+	return f;
+};
 const accept = (fixture: ReturnType<typeof setup>, text = report, cleanExit = true, extra = {}) =>
 	autoAcceptTask(fixture.board, fixture.task.id, [text], { cwd, cleanExit, ...extra });
 const acceptParent = (fixture: ReturnType<typeof setup>) =>
@@ -119,7 +123,7 @@ try {
 			assert.equal(isReviewExempt(f.task), false);
 			assert.equal(isDeterministic(f.task), true);
 			assert.equal(accept(f), true);
-			assert.equal(f.task.reason, "Deterministic auto-acceptance verified by machine assertions");
+			assert.equal(f.task.reason, "Deterministic auto-acceptance verified by machine assertions (criterion-bound, harness-observed)");
 			assert.ok(readyTasks(f.board).includes(f.successor));
 			assert.equal(isDeterministic(setup(role, { reviewTier: "deterministic", acceptance: ["exit 0"] }).task), false);
 			const hybrid = setup(role, { reviewTier: "deterministic", autoAccept: true, acceptance: ["exit 0", "Semantic behavior is correct"] });
@@ -141,10 +145,11 @@ try {
 		const request = addRequest(f, "dependency invariant", "role-review-test");
 		const [dep, task, successor] = addTasks(f, [
 			{ id: "W-dep", title: "Prerequisite", role: "bridges", requestIds: [request.id], dependsOn: [], readPaths: [], writePaths: [artifact], acceptance: ["deliver"] },
-			{ id: "W-use", title: "Dependent", role: "booker", requestIds: [request.id], dependsOn: ["W-dep"], readPaths: [], writePaths: [artifact], reviewTier: "deterministic", autoAccept: true, acceptance: [`file:${artifact}`, "exit 0"] },
+			{ id: "W-use", title: "Dependent", role: "booker", requestIds: [request.id], dependsOn: ["W-dep"], readPaths: [], writePaths: [artifact], reviewTier: "deterministic", autoAccept: true, acceptance: [`file:${artifact}`, "`npm test` exits with code 0"] },
 			{ id: "W-next", title: "Successor", role: "bridges", requestIds: [request.id], dependsOn: ["W-use"], readPaths: [], writePaths: [], acceptance: ["verify"] },
 		], cwd);
 		task.status = "reported"; task.runId = "r"; task.sessionId = "s"; task.dispatchedAt = "2026-01-01T00:00:00.000Z";
+		task.structuredEvidence = { commands: [], artifacts: [], executions: [{ command: "npm test", exitCode: 0 }], sourceLength: 1, extractedAt: "T" };
 		dep.status = "reported";
 		assert.equal(autoAcceptTask(f, "W-use", ["Status: complete\n$ ok\nexit code 0"], { cwd, cleanExit: true }), false);
 		assert.equal(task.status, "reported");

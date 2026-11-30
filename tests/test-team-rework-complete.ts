@@ -155,6 +155,13 @@ async function runAcceptanceSuite() {
 		assert.equal(autoAcceptTask(b, "W-auto", ["Lint exit 0 verified"]), false, "Must require cleanExit: true");
 		assert.equal(autoAcceptTask(b, "W-auto", ["Lint exit 0 verified"], { cleanExit: false }), false, "cleanExit: false must fail");
 
+		// v1.3.1: the criterion's own command must be harness-observed exiting 0 in this attempt.
+		b.tasks[1].structuredEvidence = {
+			commands: [], artifacts: [],
+			executions: [{ command: "eslint", exitCode: 0, at: new Date().toISOString() }],
+			sourceLength: 1, extractedAt: new Date().toISOString(),
+		};
+
 		// Auto-accept on deterministic task SUCCEEDS with cleanExit: true
 		const acceptedAuto = autoAcceptTask(b, "W-auto", ["Lint exit 0 verified"], { cleanExit: true });
 		assert.equal(acceptedAuto, true);
@@ -416,6 +423,14 @@ async function runAcceptanceSuite() {
 				if (probe.completed) {
 					observeTask(b, task.runId, task.sessionId, "reported");
 					if (isDeterministic(task)) {
+						// v1.3.1: simulate harness-observed execution evidence (the production
+						// ingestion path wires observedExecutions into structuredEvidence).
+						const jobMatch = /^(Job \d+)/.exec(task.acceptance[0] ?? "");
+						task.structuredEvidence = {
+							commands: [], artifacts: [],
+							executions: [{ command: jobMatch?.[1] ?? "Job 1", exitCode: 0, at: new Date().toISOString() }],
+							sourceLength: 1, extractedAt: new Date().toISOString(),
+						};
 						const ev = probe.report?.text ?? probe.report?.content ?? "Finished cleanly with exit code 0";
 						autoAcceptTask(b, task.id, [ev], { cleanExit: probe.cleanExit === true });
 					}

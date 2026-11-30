@@ -216,7 +216,7 @@ try {
   const h = harness(); await h.start();
   const proof = join(h.ctx.cwd, "det-proof.md"); writeFileSync(proof, "Fixture verification evidence\n");
   const specs: any[] = [
-   { ...h.spec("W-det", "booker"), reviewTier: "deterministic", autoAccept: true, acceptance: [`file:${proof}`, "exit code 0"] },
+   { ...h.spec("W-det", "booker"), reviewTier: "deterministic", autoAccept: true, acceptance: [`file:${proof}`, "cmd:verify-fixture exit 0"] },
    { ...h.spec("W-review", "booker"), reviewTier: "llm" },
    { ...h.spec("W-manual-review", "booker"), autoAccept: false }];
   for (const spec of specs) {
@@ -224,7 +224,13 @@ try {
    const started = await h.agent({ subagent_type: spec.role, prompt: `TEAM_TASK: ${spec.id}\nScoped fixture task` });
    assert.equal(started.isError, false, JSON.stringify(started));
    const childId = started.result.details.sessionId, child = h.children.get(childId)!;
+   // v1.3.1 freshness binding: the artifact must be (re)written during THIS attempt.
+   writeFileSync(proof, `Fixture verification evidence for ${spec.id}\n`);
    child.status = "idle"; child.text = `Status: complete\nVerification: ${proof}:1; exit code 0\nRemaining issues: none.`;
+   // v1.3.1: the harness must observe the criterion's own command executing successfully —
+   // append the toolCall/toolResult pair the execution extractor parses.
+   h.append(childId, { role: "assistant", content: [{ type: "toolCall", id: "tc-vf", name: "bash", arguments: { command: "verify-fixture" } }] });
+   h.append(childId, { role: "toolResult", toolName: "bash", toolCallId: "tc-vf", content: [{ type: "text", text: "verification clean" }], isError: false });
    h.append(childId, { role: "assistant", content: [{ type: "text", text: child.text }], stopReason: "stop" });
    await h.result(childId); await tick();
    if (spec.id === "W-det") {

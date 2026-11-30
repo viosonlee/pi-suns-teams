@@ -277,7 +277,7 @@ async function runVerification() {
 			{ id: "W-sem", title: "Manual code review", role: "ayton", requestIds: [q.id], dependsOn: [], readPaths: [], writePaths: [], acceptance: ["human signs off"] },
 			// Task 1: Explicit deterministic task
 			// v1.1.4: report prose (e.g. "tests passed: 15") is no longer machine-verified; only file/artifact/exit criteria are.
-			{ id: "W-det", title: "Deterministic unit tests", role: "ayton", requestIds: [q.id], dependsOn: [], readPaths: [], writePaths: [], reviewTier: "deterministic", autoAccept: true, acceptance: ["exit code 0"] },
+			{ id: "W-det", title: "Deterministic unit tests", role: "ayton", requestIds: [q.id], dependsOn: [], readPaths: [], writePaths: [], reviewTier: "deterministic", autoAccept: true, acceptance: ["`npm test` exits with code 0"] },
 		], "/workspace");
 
 		assert.equal(isDeterministic(tasks[0]), false);
@@ -300,11 +300,17 @@ async function runVerification() {
 		assert.equal(autoAcceptTask(b, "W-det", errorEvidence, { cleanExit: true }), false, "Fatal error evidence must NOT auto-accept");
 		assert.equal(tasks[1].status, "reported", "Failed auto-accept must not mark task done");
 
-		// Rule 4: Valid clean exit evidence with cleanExit: true auto-accepts
+		// v1.3.1: prose exit claims are never evidence — without harness-observed executions the
+		// criterion-bound command cannot verify, even with clean prose.
+		assert.equal(autoAcceptTask(b, "W-det", cleanEvidence, { cleanExit: true }), false, "Prose exit-0 without harness observation must fail closed");
+		assert.equal(tasks[1].status, "reported");
+
+		// Rule 4: harness-observed `npm test` exiting 0 (the criterion's own command) auto-accepts.
+		tasks[1].structuredEvidence = { commands: [], artifacts: [], executions: [{ command: "npm test", exitCode: 0 }], sourceLength: 1, extractedAt: "T" };
 		const accepted = autoAcceptTask(b, "W-det", cleanEvidence, { cleanExit: true });
 		assert.equal(accepted, true, "Clean exit must be auto-accepted");
 		assert.equal(tasks[1].status, "done");
-		assert.equal(tasks[1].reason, "Deterministic auto-acceptance verified by machine assertions");
+		assert.equal(tasks[1].reason, "Deterministic auto-acceptance verified by machine assertions (criterion-bound, harness-observed)");
 	});
 
 	// -------------------------------------------------------------------------
@@ -408,7 +414,7 @@ async function runVerification() {
 				dependsOn: [],
 				readPaths: [],
 				writePaths: [`src/mod-${i}.ts`],
-				acceptance: [`exit code 0`],
+				acceptance: ["`npm test` exits with code 0"],
 				reviewTier: "deterministic",
 				autoAccept: true
 			}], "/workspace");
@@ -430,7 +436,11 @@ async function runVerification() {
 				JSON.stringify({ type: "session", id: childId, timestamp: new Date().toISOString() }),
 				JSON.stringify({ type: "custom", id: "c1", customType: "pi-web:subagent", data: { version: 1, parentSessionId: parentId } }),
 				JSON.stringify({ type: "message", id: "m1", parentId: "c1", message: { role: "user", content: `TEAM_TASK: ${task.id}` }, timestamp: new Date().toISOString() }),
-				JSON.stringify({ type: "message", id: "m2", parentId: "m1", message: { role: "assistant", stopReason: "stop", content: `Completed ${task.id} cleanly with exit code 0` }, timestamp: new Date().toISOString() })
+				// v1.3.1: the harness must observe the criterion's own command executing successfully
+				// inside the child session — prose exit claims alone cannot settle a deterministic task.
+				JSON.stringify({ type: "message", id: "m1b", parentId: "m1", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "npm test" } }] }, timestamp: new Date().toISOString() }),
+				JSON.stringify({ type: "message", id: "m1c", parentId: "m1b", message: { role: "toolResult", toolName: "bash", toolCallId: "tc-1", content: [{ type: "text", text: "51/51 test files passed" }], isError: false }, timestamp: new Date().toISOString() }),
+				JSON.stringify({ type: "message", id: "m2", parentId: "m1c", message: { role: "assistant", stopReason: "stop", content: `Completed ${task.id} cleanly with exit code 0` }, timestamp: new Date().toISOString() })
 			];
 			writeFileSync(filePath, lines.join("\n") + "\n");
 			clearSessionPathCache();
@@ -466,9 +476,12 @@ async function runVerification() {
 				});
 				assert.equal(probe.completed, true);
 				task.status = "reported";
+				// v1.3.1: wire the harness-observed executions into structured evidence exactly like the
+				// production ingestion path (extractStructuredEvidence with observedExecutions) does.
+				task.structuredEvidence = { commands: [], artifacts: [], executions: probe.observedExecutions ?? [], sourceLength: 1, extractedAt: new Date().toISOString() };
 				const ev = probe.report?.text ?? probe.report?.content ?? "Completed cleanly with exit code 0";
 				const accepted = autoAcceptTask(b, task.id, [ev], { cleanExit: probe.cleanExit === true });
-				assert.equal(accepted, true);
+				assert.equal(accepted, true, `${task.id}: ${JSON.stringify(task.acceptanceAudit ?? "no audit")}`);
 				activeRunning--;
 			}
 		}
@@ -708,7 +721,9 @@ async function runVerification() {
 			let threwError = false;
 			try {
 				const wrappedCmd = wrapInBwrapSandbox(`touch ${targetFile}`, tempTestDir);
-				execSync(wrappedCmd, { stdio: "pipe" });
+				// LC_ALL=C: the assertion below matches the English kernel/libc error text;
+				// without it, localized systems (e.g. zh_CN) emit a translated message.
+				execSync(wrappedCmd, { stdio: "pipe", env: { ...process.env, LC_ALL: "C" } });
 			} catch (err: any) {
 				threwError = true;
 				const stderr = err.stderr?.toString() || err.message;

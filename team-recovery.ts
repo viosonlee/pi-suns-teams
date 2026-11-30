@@ -174,6 +174,8 @@ export interface RecoveryDerivation {
 	observedCommands?: string[];
 	/** Bash commands whose completed toolResult carried isError — authoritative nonzero exits. */
 	observedFailedCommands?: string[];
+	/** v1.3.1: ordered per-execution outcomes (last-wins semantics live in the ledger acceptance binding). */
+	observedExecutions?: ObservedExecution[];
 	/**
 	 * Terminal evidence observed for this attempt. Present only when the derivation
 	 * itself classified a terminal state; an unbound marker never becomes terminal
@@ -224,6 +226,8 @@ export interface RecoveryReadResult {
 	nativeReportText?: string;
 	observedCommands?: string[];
 	observedFailedCommands?: string[];
+	/** v1.3.1: ordered per-execution outcomes for acceptance binding. */
+	observedExecutions?: ObservedExecution[];
 	terminal?: TerminalEvidence;
 	cleanExit?: boolean;
 	/** No decisive attempt evidence (unreadable/ambiguous/oversized/truncated/live): claim nothing. */
@@ -595,6 +599,83 @@ export function failedCommandsForHostedReport(entries: SessionEntryLike[], repor
 	return index < 0 ? [] : collectObservedFailedCommands(active.branch, index, attemptIdentity({ reportNotBefore }));
 }
 
+/**
+ * v1.3.1 acceptance-binding: one harness-observed bash execution, in execution order.
+ * Unlike collectObservedCommands (deduplicated, exit-blind), this preserves repeats and
+ * the authoritative per-execution outcome: exitCode 0 when the completed toolResult is not
+ * an error; the parsed `Command exited with code N` (or 1) when it is. Acceptance binding
+ * requires this order so an iterative fix-then-pass flow verifies on the LAST execution.
+ * Commands nested inside codemode `tools.bash` calls are deliberately EXCLUDED: their exit
+ * outcomes cannot be attributed (one codemode result covers many commands), and acceptance
+ * evidence must fail closed rather than inherit an ambiguous success.
+ */
+export interface ObservedExecution {
+	command: string;
+	exitCode: number;
+}
+
+/** Parse the pi bash tool's trailing exit marker, e.g. `Command exited with code 2`. */
+function parseBashExitCodeText(content: unknown): number | undefined {
+	const blocks = Array.isArray(content) ? content : [];
+	const text = blocks
+		.map(block => (isObject(block) && typeof block.text === "string" ? block.text : ""))
+		.join("\n");
+	const match = text.match(/Command exited with code (\d+)/);
+	return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * Ordered harness-observed bash executions in the attempt window. A toolCall whose toolResult
+ * never completed is not evidence of any outcome and is dropped entirely. A call observed in
+ * BOTH success and failure is impossible by construction (one result per call id).
+ */
+function collectCommandExecutions(branch: SessionEntryLike[], reportIndex: number, identity: AttemptIdentity): ObservedExecution[] {
+	const outcomes = new Map<string, number>();
+	for (let i = 0; i <= reportIndex; i += 1) {
+		const entry = branch[i];
+		if (entry.type !== "message" || !isObject(entry.message) || entry.message.role !== "toolResult") continue;
+		const id = toolResultCallId(entry.message);
+		if (!id) continue;
+		if (entry.message.isError === true) {
+			outcomes.set(id, parseBashExitCodeText(entry.message.content) ?? 1);
+		} else {
+			outcomes.set(id, 0);
+		}
+	}
+	const executions: ObservedExecution[] = [];
+	for (let i = 0; i <= reportIndex; i += 1) {
+		const entry = branch[i];
+		if (entry.type !== "message" || !isObject(entry.message) || entry.message.role !== "assistant") continue;
+		if (identityRequested(identity)) {
+			const at = entryTimeMs(entry);
+			if (identity.cutoffInvalid || at === undefined) continue;
+			if (identity.cutoff !== undefined && at < identity.cutoff) continue;
+		}
+		const content = Array.isArray(entry.message.content) ? entry.message.content : [];
+		for (const block of content) {
+			if (!isObject(block) || block.type !== "toolCall") continue;
+			const name = asString(block.name)?.toLowerCase();
+			if (name !== "bash") continue;
+			const callId = asString(block.id);
+			const args = isObject(block.arguments) ? block.arguments : undefined;
+			const cmd = (asString(args?.command) ?? asString(args?.cmd))?.trim();
+			if (!cmd) continue;
+			// A call without a completed result proves nothing about any exit; skip it.
+			if (!callId || !outcomes.has(callId)) continue;
+			executions.push({ command: cmd, exitCode: outcomes.get(callId)! });
+		}
+	}
+	return executions;
+}
+
+/** Public sibling of collectCommandExecutions over hosted-report entries (Batch v1.3.1). */
+export function executionsForHostedReport(entries: SessionEntryLike[], reportNotBefore?: string): ObservedExecution[] {
+	const active = buildActiveBranch(entries);
+	if (!active.ok) return [];
+	const index = active.branch.findLastIndex(e => e.type === "message" && e.message?.role === "assistant");
+	return index < 0 ? [] : collectCommandExecutions(active.branch, index, attemptIdentity({ reportNotBefore }));
+}
+
 function extractCodemodeCommands(code: string): string[] {
 	const out: string[] = [];
 	const re = /\btools\.bash\s*\(\s*\{\s*command\s*:\s*(["'`])((?:\\.|(?!\1)[\s\S])*?)\1/g;
@@ -873,6 +954,8 @@ export function deriveRecoveredReport(
 	const observedCommands = collectObservedCommands(branch, reportIndex, identity);
 	// rework-H4: authoritative nonzero exits (bash toolResult isError) travel beside the clean list.
 	const observedFailedCommands = collectObservedFailedCommands(branch, reportIndex, identity);
+	// v1.3.1: ordered per-execution outcomes for criterion-to-command acceptance binding.
+	const observedExecutions = collectCommandExecutions(branch, reportIndex, identity);
 
 	// Post-report activity was located above (before any terminal inference). Only
 	// markers attributable to this attempt can be terminal evidence: an unbound or
@@ -919,6 +1002,7 @@ export function deriveRecoveredReport(
 				cleanExit: true,
 				...(observedCommands.length ? { observedCommands } : {}),
 			...(observedFailedCommands.length ? { observedFailedCommands } : {}),
+			...(observedExecutions.length ? { observedExecutions } : {}),
 			};
 		}
 		if (markerNormalized === "running" || markerNormalized === "queued") {
@@ -975,7 +1059,8 @@ export function deriveRecoveredReport(
 		hostStatus,
 		report,
 		...(observedCommands.length ? { observedCommands } : {}),
-			...(observedFailedCommands.length ? { observedFailedCommands } : {}),
+		...(observedFailedCommands.length ? { observedFailedCommands } : {}),
+		...(observedExecutions.length ? { observedExecutions } : {}),
 	};
 }
 
@@ -1535,7 +1620,8 @@ export function recoverChildReport(sessionId: string, options: RecoverChildOptio
 		...(derived.report ? { report: derived.report } : {}),
 		...(derived.nativeReportText ? { nativeReportText: derived.nativeReportText } : {}),
 		...(derived.observedCommands?.length ? { observedCommands: derived.observedCommands } : {}),
-			...(derived.observedFailedCommands?.length ? { observedFailedCommands: derived.observedFailedCommands } : {}),
+		...(derived.observedFailedCommands?.length ? { observedFailedCommands: derived.observedFailedCommands } : {}),
+		...(derived.observedExecutions?.length ? { observedExecutions: derived.observedExecutions } : {}),
 		...(derived.terminal ? { terminal: derived.terminal } : {}),
 		...(derived.cleanExit !== undefined ? { cleanExit: derived.cleanExit } : {}),
 		...(derived.uncertain ? { uncertain: true } : {}),
@@ -1594,6 +1680,10 @@ export interface ProbeChildResult {
 	reportText?: string;
 	/** Bash commands actually executed in the child's active branch for this attempt. */
 	observedCommands?: string[];
+	/** Bash commands whose completed toolResult carried isError — authoritative nonzero exits. */
+	observedFailedCommands?: string[];
+	/** v1.3.1: ordered per-execution outcomes for acceptance binding. */
+	observedExecutions?: ObservedExecution[];
 	reason?: string;
 	file?: string;
 	fileMtimeMs?: number;
@@ -1619,7 +1709,7 @@ export function probeLiveChildSession(
 	if (res.status === "recovered" && res.report) {
 		// A recovered report is evidence for reporting only: accepted:false and no
 		// terminal-exit proof. `cleanExit` keeps its historical caller contract.
-		return { sessionId, completed: true, failed: false, cleanExit: true, terminalExitProof: false, status: "completed", report: res.report, reportText: res.report.text ?? res.report.content, observedCommands: res.observedCommands, observedFailedCommands: res.observedFailedCommands, file: res.file, probeLatencyMs };
+		return { sessionId, completed: true, failed: false, cleanExit: true, terminalExitProof: false, status: "completed", report: res.report, reportText: res.report.text ?? res.report.content, observedCommands: res.observedCommands, observedFailedCommands: res.observedFailedCommands, observedExecutions: res.observedExecutions, file: res.file, probeLatencyMs };
 	}
 	if (res.status === "native-completed") {
 		const terminal = res.terminal;
@@ -1627,9 +1717,9 @@ export function probeLiveChildSession(
 		if (!bound) {
 			// An unbound native completion (for example a host status with no attempt
 			// window) is an observation, not decisive attempt evidence.
-			return { sessionId, completed: false, failed: false, cleanExit: false, terminalExitProof: false, uncertain: true, status: res.status, reason: res.reason, ...(terminal ? { terminal } : {}), reportText: res.nativeReportText, observedCommands: res.observedCommands, observedFailedCommands: res.observedFailedCommands, file: res.file, probeLatencyMs };
+			return { sessionId, completed: false, failed: false, cleanExit: false, terminalExitProof: false, uncertain: true, status: res.status, reason: res.reason, ...(terminal ? { terminal } : {}), reportText: res.nativeReportText, observedCommands: res.observedCommands, observedFailedCommands: res.observedFailedCommands, observedExecutions: res.observedExecutions, file: res.file, probeLatencyMs };
 		}
-		return { sessionId, completed: true, failed: false, cleanExit: true, terminalExitProof: true, status: "completed", ...(terminal ? { terminal } : {}), reportText: res.nativeReportText, observedCommands: res.observedCommands, observedFailedCommands: res.observedFailedCommands, file: res.file, probeLatencyMs };
+		return { sessionId, completed: true, failed: false, cleanExit: true, terminalExitProof: true, status: "completed", ...(terminal ? { terminal } : {}), reportText: res.nativeReportText, observedCommands: res.observedCommands, observedFailedCommands: res.observedFailedCommands, observedExecutions: res.observedExecutions, file: res.file, probeLatencyMs };
 	}
 	// A terminal failure can settle the attempt only when it is bound to this
 	// attempt. Reason prose is never parsed here.

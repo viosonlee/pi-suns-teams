@@ -95,6 +95,8 @@ export interface WorkTask {
 	retiredInto?: string;
 	/** Batch 2 §2.1: first-class structured acceptance evidence, kept separate from clipped prose. */
 	structuredEvidence?: StructuredEvidence;
+	/** v1.3.1: per-criterion machine verdicts from the latest autoAcceptTask evaluation (PASS/FAIL lines). */
+	acceptanceAudit?: string[];
 	/** Batch 2 §2.2: reviewTier "advisory" — feedback is recorded but NEVER gates worker settlement. */
 	reviewAdvisory?: boolean;
 	/**
@@ -1124,6 +1126,11 @@ export function markDispatched(board: WorkLedger, id: string, role: string, runI
 	if (resume && board.tasks.some(other => other.id !== id && liveWork(other.status) && other.sessionId === resume)) throw new Error(`${id}: child is already owned by live work.`);
 	task.status = "running"; task.runId = runId; task.dispatchedAt = new Date().toISOString();
 	delete task.completedNotifiedRunId;
+	// v1.3.1: a fresh attempt must never inherit the previous attempt's machine-verification state.
+	// Executions rows are attempt-window evidence; pooled rows from attempt N-1 could otherwise
+	// satisfy attempt N's criteria without the command ever running again.
+	delete task.structuredEvidence;
+	delete task.acceptanceAudit;
 	// An explicit dispatch consumes the manual hold atomically with the reservation; nothing about the
 	// reservation is left for the daemon to re-launch. The durable origin is recorded in evidence first
 	// so a later rework return-to-ready can restore the hold (Batch 1 §1.4).
@@ -1597,7 +1604,7 @@ export function isMachineAssertion(criterion: string): boolean {
 	return (
 		/^file:/i.test(trimmed) ||
 		/^artifact:/i.test(trimmed) ||
-		/exit(?:ed)?(?: with)?(?: code)?(?::| )+0/i.test(trimmed) ||
+		EXIT_ASSERTION_RE.test(trimmed) ||
 		/\bexit 0\b/i.test(trimmed)
 	);
 }
@@ -1628,6 +1635,164 @@ export function isReviewExempt(task: WorkTask): boolean {
 	return task.reviewTier === undefined && (task.role === "ayton" || task.role === "cameron");
 }
 
+// --------------------------------------------------------------------------
+// v1.3.1 — criterion-to-command acceptance binding
+// --------------------------------------------------------------------------
+
+/** Normalize a shell command string for identity comparison: whitespace-collapsed, trimmed. */
+export function normalizeCommandText(value: string): string {
+	return (typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
+}
+
+/** Decompose a composite shell line into its command segments (`cd x && npm test` → ["cd x", "npm test"]). */
+export function shellSegments(line: string): string[] {
+	return normalizeCommandText(line)
+		.split(/\s*(?:&&|\|\||;|\||>)\s*/)
+		.map(s => normalizeCommandText(s))
+		.filter(Boolean);
+}
+
+/** True when `cmd` IS one whole shell-composition segment of `line` (or the whole line itself). */
+export function commandMatchesShellLine(cmd: string, line: string): boolean {
+	const a = normalizeCommandText(cmd);
+	const b = normalizeCommandText(line);
+	if (!a || !b) return false;
+	if (a === b) return true;
+	return shellSegments(b).includes(a);
+}
+
+/**
+ * Drop leading environment-prefix segments from a shell line's segment list:
+ * `cd path` directory changes and `VAR=value` environment assignments carry no outcome identity
+ * of their own — `cd /repo && npm test` and `npm test` are the same acceptance command.
+ */
+function outcomeSegments(line: string): string[] {
+	return shellSegments(line).filter(seg => !/^cd\s+\S+$/.test(seg) && !/^[A-Za-z_][A-Za-z0-9_]*=\S*$/.test(seg));
+}
+
+/**
+ * Does the criterion command match this observed execution line? Whole-line strict match after
+ * stripping `cd`/`VAR=` environment prefixes on BOTH sides. Nothing is a substring of anything:
+ * `npm test --reporter=x` never satisfies `npm test` and vice versa.
+ */
+export function executionMatchesCriterionCommand(criterionCommand: string, executionLine: string): boolean {
+	const want = outcomeSegments(criterionCommand);
+	const got = outcomeSegments(executionLine);
+	if (!want.length || !got.length) return false;
+	if (want.length !== got.length) return false;
+	return want.every((seg, i) => seg === got[i]);
+}
+
+/** The machine-assertion exit-code phrase, used both for detection and for command extraction. */
+const EXIT_ASSERTION_RE = /exit(?:ed|s)?(?:\s+with)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b/i;
+
+/**
+ * Extract the REQUIRED command identity from an exit-code acceptance criterion.
+ * Returns undefined for a bare "exit code 0" (or "tests pass with exit 0") — such a criterion
+ * names no command, so it can never be machine-verified and must fail closed at settlement.
+ * Handles: `cmd:<command>`, backticked commands anywhere, leading `<command> exits/exited/with exit…`,
+ * and `<command> exit code 0` composite forms (stripping imperative filler verbs and cd/env prefixes).
+ */
+export function extractAssertionCommand(criterion: string): string | undefined {
+	const text = normalizeCommandText(criterion);
+	if (!text || !EXIT_ASSERTION_RE.test(text)) return undefined;
+	// Parenthetical exit assertions (`cmd (exit code 0)`) are commentary, not command identity.
+	// After EXIT_ASSERTION_RE strips the assertion words, dangling `(`/`)` fragments may survive
+	// (`npm test (`) — real commands never end in an unmatched bracket, so those fragments go too.
+	const deParen = (v: string): string => normalizeCommandText(
+		v.replace(/\(\s*(?:exits?[^)]*|with[^)]*exit[^)]*)\)/gi, " ")
+			.replace(/\(\s*\)/g, " ")
+			.replace(/[()\[\]]+\s*$/, " ")
+			.replace(/^\s*[()\[\]]+/, " "),
+	);
+	// 1. Explicit machine contract: `cmd:npm test exit code 0` (prefix anchored).
+	const cmdPrefix = text.match(/^cmd\s*:\s*(.+)$/i);
+	if (cmdPrefix) {
+		const body = deParen(cmdPrefix[1].replace(EXIT_ASSERTION_RE, ""));
+		const cleaned = cleanCriterionCommandText(body);
+		if (cleaned) return cleaned;
+	}
+	// 2. A backticked command anywhere in the criterion is the identity: "`npm test` exits with code 0".
+	const backtick = text.match(/`([^`\n]{2,300})`/);
+	if (backtick) {
+		const cleaned = cleanCriterionCommandText(backtick[1]);
+		if (cleaned) return cleaned;
+	}
+	// 3. Free-form: the words before the exit phrase are the command candidate. Prose heads
+	// ("tests pass with…") fail closed — they name no executable command.
+	const head = deParen(text.replace(EXIT_ASSERTION_RE, "\u0000").split("\u0000")[0] ?? "");
+	const cleaned = cleanCriterionCommandText(head);
+	if (!cleaned || readsAsProse(cleaned)) return undefined;
+	return cleaned;
+}
+
+/** Strip filler verbs/punctuation/prefixes from a raw criterion command candidate. */
+function cleanCriterionCommandText(raw: string): string {
+	let s = normalizeCommandText(raw).replace(/[`"']/g, "").replace(/[.;:]+$/, "").trim();
+	// Drop leading filler phrases that never belong to the executed command itself.
+	s = s.replace(/^(?:the\s+)?(?:command\s+|cmd\s+)/i, "");
+	// Drop leading imperative verbs the parent uses in prose (run/runs/ran/execute…/verify…/ensure…).
+	// Applied repeatedly so "verify npm test exits 0" and "run npm test" both reduce to the command.
+	for (let guard = 0; guard < 3; guard += 1) {
+		const stripped = s.replace(/^(?:run|runs|ran|execute(?:s|d)?|invoke(?:s|d)?|verify(?:\s+that)?|ensure(?:\s+that)?|perform(?:s|ed)?|check(?:s)?\s+that|make\s+sure(?:\s+that)?|and\s+then|then)\s+/i, "");
+		if (stripped === s) break;
+		s = stripped;
+	}
+	// Environment prefixes carry no outcome identity; drop them consistently with the matcher.
+	return outcomeSegments(s).join(" && ");
+}
+
+/** Prose tokens that never appear as standalone words inside a real shell command. */
+const COMMAND_PROSE_STOPWORDS = new Set([
+	"pass", "passes", "passed", "passing", "succeed", "succeeds", "succeeded", "successful", "successfully",
+	"complete", "completes", "completed", "finish", "finishes", "finished", "should", "must", "shall",
+	"the", "a", "an", "all", "with", "and", "or", "but", "be", "been", "is", "are", "was", "were",
+	"will", "would", "can", "could", "that", "this", "then", "when", "if", "of", "at", "by",
+]);
+
+/**
+ * True when a free-form command candidate actually reads as English prose rather than a shell
+ * command. Applied ONLY to free-form extraction — explicit `cmd:` contracts and backticked
+ * commands are machine-authored identity and bypass this check.
+ */
+export function readsAsProse(commandCandidate: string): boolean {
+	return shellSegments(commandCandidate).some(seg => seg.split(/\s+/).some(tok => COMMAND_PROSE_STOPWORDS.has(tok.toLowerCase())));
+}
+
+export interface AssertionVerdict {
+	criterion: string;
+	kind: "exit" | "file";
+	verified: boolean;
+	/** Human/machine-auditable reason for the verdict (never prose-pass/fail claims). */
+	detail: string;
+}
+
+/**
+ * v1.3.1 binding verdict for ONE exit-code criterion against ordered harness-observed executions.
+ * Last-wins per matching command line: an iterative fix-then-pass flow verifies on the FINAL
+ * execution, but a fix-then-fail or a never-run command can never verify. No prose fallback exists.
+ */
+export function verifyExitAssertion(criterion: string, executions: EvidenceExecution[]): AssertionVerdict {
+	const required = extractAssertionCommand(criterion);
+	if (!required) {
+		return { criterion, kind: "exit", verified: false, detail: "criterion names no command — bare exit-code assertions cannot be machine-verified" };
+	}
+	let matched = 0;
+	let lastExit: number | undefined;
+	for (const exec of executions) {
+		if (!executionMatchesCriterionCommand(required, exec.command)) continue;
+		matched += 1;
+		lastExit = exec.exitCode;
+	}
+	if (!matched) {
+		return { criterion, kind: "exit", verified: false, detail: `required command "${required}" was never observed executing in this attempt` };
+	}
+	if (lastExit !== 0) {
+		return { criterion, kind: "exit", verified: false, detail: `required command "${required}" last observed execution exited ${lastExit}` };
+	}
+	return { criterion, kind: "exit", verified: true, detail: `required command "${required}" observed exiting 0 (${matched} execution${matched === 1 ? "" : "s"}, last-wins)` };
+}
+
 /**
  * Deterministic-only automatic settlement.
  *
@@ -1636,6 +1801,13 @@ export function isReviewExempt(task: WorkTask): boolean {
  * until the main CP accepts it. Inferring "done" from a subagent's prose was fragile (future
  * tense, Markdown status headings, recovered reports without terminal proof), so the ledger
  * settles automatically ONLY for explicit machine assertions.
+ *
+ * v1.3.1 acceptance binding: exit-code criteria verify ONLY against the command they name,
+ * observed by the harness in the current attempt window with last-wins outcome semantics.
+ * A bare "exit code 0" criterion names no command and fails closed; pooled irrelevant exits
+ * (the classic `git status` satisfying `npm test`) are impossible by construction. File/artifact
+ * assertions additionally require freshness: the target's mtime must be at/after the current
+ * attempt's dispatch time (when one is recorded), so pre-existing files never satisfy them.
  */
 export function autoAcceptTask(
 	board: WorkLedger,
@@ -1667,45 +1839,57 @@ export function autoAcceptTask(
 	if (!evText.trim() || FATAL_SUMMARY_RE.test(evText)) return false;
 
 	// 5. Concrete item-by-item verification of every required machine assertion.
+	// v1.3.1: every verdict is recorded into task.acceptanceAudit regardless of the outcome,
+	// so a refused settlement is diagnosable from the ledger instead of silently re-reviewing.
+	const executions = task.structuredEvidence?.executions ?? [];
+	const verdicts: AssertionVerdict[] = [];
 	for (const crit of task.acceptance) {
-		let verified = false;
-
 		// A. File/Artifact assertion: e.g. "file:/path/to/artifact" or "artifact:/path/to/artifact"
 		if (/^(?:file|artifact):/i.test(crit)) {
 			const targetFile = crit.replace(/^(?:file|artifact):\s*/i, "").trim();
 			const resolvedPath = isAbsolute(targetFile)
 				? targetFile
 				: resolve(task.worktreePath || options?.cwd || process.cwd(), targetFile);
+			let verified = false;
+			let detail: string;
 			try {
 				// A directory reports a non-zero size too, so require a regular non-empty file.
 				const st = statSync(resolvedPath);
-				if (st.isFile() && st.size > 0) {
-					verified = true;
+				if (!st.isFile() || st.size <= 0) {
+					detail = `${resolvedPath} is missing, empty, or not a regular file`;
+				} else {
+					// v1.3.1 freshness binding: when the attempt's dispatch time is known, the artifact
+					// must have been (re)written during THIS attempt — a pre-existing same-named file
+					// never satisfies the assertion. 2s epsilon covers coarse filesystem timestamps.
+					const dispatchedMs = task.dispatchedAt ? Date.parse(task.dispatchedAt) : Number.NaN;
+					if (Number.isFinite(dispatchedMs) && st.mtimeMs < dispatchedMs - 2000) {
+						detail = `${resolvedPath} predates this attempt's dispatch (mtime ${new Date(st.mtimeMs).toISOString()} < dispatchedAt ${task.dispatchedAt}); pre-existing files never satisfy artifact assertions`;
+					} else {
+						verified = true;
+						detail = `${resolvedPath} exists, non-empty (${st.size} bytes)${Number.isFinite(dispatchedMs) ? ", written within the attempt window" : ""}`;
+					}
 				}
 			} catch {
-				verified = false;
+				detail = `${resolvedPath} is missing, empty, or not a regular file`;
 			}
+			verdicts.push({ criterion: crit, kind: "file", verified, detail });
 		}
 
-		// B. Exit code assertion: e.g. "exit code 0", "exit: 0", "exited with code 0", "exit 0"
-		else if (/exit(?:ed)?(?: with)?(?: code)?(?::| )+0|\bexit 0\b/i.test(crit)) {
-			// Batch 2 §2.1: prefer first-class structured evidence when any row carries an
-			// observed exit code — a harness-observed exit is strictly stronger than prose.
-			const rows = task.structuredEvidence?.commands ?? [];
-			const coded = rows.filter(r => typeof r.exitCode === "number");
-			if (coded.length) {
-				verified = coded.some(r => r.exitCode === 0) && !coded.some(r => r.exitCode !== 0);
-			} else if (/exit(?:ed)?(?: with)?(?: code)?(?::| )+0|\bexit 0\b/i.test(evText) && !/exit(?:ed)?(?: with)?(?: code)?(?::| )+[1-9]/i.test(evText)) {
-				verified = true;
-			}
+		// B. Exit code assertion: the criterion's OWN command must have been observed exiting 0.
+		else if (EXIT_ASSERTION_RE.test(crit) || /\bexit 0\b/i.test(crit)) {
+			verdicts.push(verifyExitAssertion(crit, executions));
 		}
 
-		if (!verified) return false;
+		if (!verdicts[verdicts.length - 1]?.verified) {
+			task.acceptanceAudit = verdicts.map(v => `${v.verified ? "PASS" : "FAIL"} [${v.kind}] ${v.criterion} — ${v.detail}`);
+			return false;
+		}
 	}
 
 	task.status = "done";
 	task.evidence = [...evidence];
-	task.reason = "Deterministic auto-acceptance verified by machine assertions";
+	task.acceptanceAudit = verdicts.map(v => `${v.verified ? "PASS" : "FAIL"} [${v.kind}] ${v.criterion} — ${v.detail}`);
+	task.reason = "Deterministic auto-acceptance verified by machine assertions (criterion-bound, harness-observed)";
 	task.archivedAt = new Date().toISOString();
 	board.revision++;
 	return true;
@@ -3691,6 +3875,13 @@ export function formatHolderRejection(opts: {
 // Batch 2 §2.1 — first-class structured acceptance evidence
 // --------------------------------------------------------------------------
 
+/** One harness-observed execution of a bash command, in execution order (never deduplicated). */
+export interface EvidenceExecution {
+	command: string;
+	/** 0 = the completed toolResult was not an error; nonzero = authoritative observed failure. */
+	exitCode: number;
+}
+
 /** One executed command the worker cites in its report, normalized into a machine-usable record. */
 export interface EvidenceCommand {
 	command: string;
@@ -3710,6 +3901,14 @@ export interface EvidenceCommand {
  */
 export interface StructuredEvidence {
 	commands: EvidenceCommand[];
+	/**
+	 * v1.3.1 acceptance binding: ordered harness-observed executions in the attempt window.
+	 * This is the ONLY ground truth autoAcceptTask consults for exit-code assertions — report
+	 * prose never satisfies an exit criterion. Rows are replaced wholesale whenever a fresh
+	 * extraction carries any rows (the probe window is monotonic within one attempt), so a
+	 * later re-execution of the same command supersedes its earlier failure (last-wins).
+	 */
+	executions?: EvidenceExecution[];
 	/** Repo-relative or absolute artefact paths the report cites (files produced/verified). */
 	artifacts: string[];
 	gitSha?: string;
@@ -3739,6 +3938,8 @@ export function extractStructuredEvidence(
 	options?: {
 		observedCommands?: string[];
 		observedFailures?: string[];
+		/** v1.3.1: ordered harness-observed executions; carried verbatim into the record. */
+		observedExecutions?: EvidenceExecution[];
 		fullReportPath?: string;
 		now?: string;
 	},
@@ -3746,6 +3947,7 @@ export function extractStructuredEvidence(
 	const text = typeof reportText === "string" ? reportText : "";
 	const observed = options?.observedCommands ?? [];
 	const failedObserved = options?.observedFailures ?? [];
+	const executions = (options?.observedExecutions ?? []).map(row => ({ command: row.command, exitCode: row.exitCode }));
 	const commands = new Map<string, EvidenceCommand>();
 	const seenSha = (() => {
 		const m = text.match(/\b(?:commit|sha|rev(?:ision)?)[:\s#@]*([0-9a-f]{7,40})\b/i);
@@ -3835,6 +4037,7 @@ export function extractStructuredEvidence(
 
 	return {
 		commands: [...commands.values()],
+		...(executions.length ? { executions } : {}),
 		artifacts,
 		gitSha: seenSha,
 		fullReportPath: options?.fullReportPath,
@@ -3858,8 +4061,14 @@ export function mergeStructuredEvidence(
 			: c);
 	}
 	const artifacts = [...new Set([...prior.artifacts, ...incoming.artifacts])];
+	// v1.3.1: executions REPLACE wholesale whenever the fresh extraction carries any rows —
+	// the probe re-reads the full attempt window every cycle, so the newest snapshot is the
+	// most complete one and last-wins per command is preserved. Rows are only kept from the
+	// prior record when the fresh probe window yielded nothing (partial/clipped read).
+	const executions = incoming.executions?.length ? incoming.executions : prior.executions;
 	return {
 		commands: [...commands.values()],
+		...(executions?.length ? { executions } : {}),
 		artifacts,
 		gitSha: incoming.gitSha ?? prior.gitSha,
 		fullReportPath: incoming.fullReportPath ?? prior.fullReportPath,

@@ -69,35 +69,68 @@ test('structuredCommandRefs yields verifyEvidenceRefs-compatible rows preferring
 	assert.deepEqual(structuredCommandRefs(undefined), []);
 });
 
-test('autoAcceptTask prefers structured observed exit codes over prose', () => {
-	const fixture = () => {
+test('autoAcceptTask v1.3.1: bare exit criteria fail closed; only criterion-bound harness executions verify', () => {
+	const fixture = (acceptance: string[] = ['`npm test` exits with code 0']) => {
 		const b = newLedger();
 		const q = addRequest(b, 'build the thing', 'input:1');
 		addTasks(b, [{
 			id: 'W-1', title: 'run tests', role: 'ayton', requestIds: [q.id], dependsOn: [],
-			readPaths: [], writePaths: ['tests/x.ts'], acceptance: ['exit code 0'],
+			readPaths: [], writePaths: ['tests/x.ts'], acceptance,
 			reviewTier: 'deterministic', autoAccept: true,
 		}], '/repo');
 		const task = b.tasks.find(t => t.id === 'W-1')!;
 		task.status = 'reported';
 		return { b, task };
 	};
-	// No structured rows: prose fallback still applies (legacy behavior).
+	const ev = (rows: Array<{ command: string; exitCode: number }>) =>
+		({ commands: [], artifacts: [], executions: rows, sourceLength: 10, extractedAt: 'T' });
+	// R13: bare "exit code 0" names no command — prose can never settle it.
 	{
-		const { b } = fixture();
-		assert.equal(autoAcceptTask(b, 'W-1', ['npm test exit 0'], { cleanExit: true, cwd: '/repo' }), true);
+		const { b } = fixture(['exit code 0']);
+		assert.equal(autoAcceptTask(b, 'W-1', ['npm test exit 0'], { cleanExit: true, cwd: '/repo' }), false, 'bare criterion fails closed');
 	}
-	// An observed NONZERO exit code vetoes even when prose claims exit 0.
+	// A pooled irrelevant command (git status) never satisfies `npm test`.
 	{
 		const { b, task } = fixture();
-		task.structuredEvidence = { commands: [{ command: 'npm test', exitCode: 2 }], artifacts: [], sourceLength: 10, extractedAt: 'T' };
-		assert.equal(autoAcceptTask(b, 'W-1', ['npm test exit 0'], { cleanExit: true, cwd: '/repo' }), false, 'observed nonzero exit vetoes prose exit-0 claim');
+		task.structuredEvidence = ev([{ command: 'git status', exitCode: 0 }]);
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), false, 'irrelevant command never binds');
 	}
-	// An observed clean exit accepts even when prose never mentions exit 0.
+	// Bound harness-observed exit 0 verifies; audit lines are recorded.
+	{
+		const { b, task } = fixture();
+		task.structuredEvidence = ev([{ command: 'npm test', exitCode: 0 }]);
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), true, 'bound observed exit 0 verifies');
+		assert.ok((task.acceptanceAudit ?? []).some(l => l.startsWith('PASS')), 'audit records PASS lines');
+	}
+	// R12: supersets do not satisfy — `npm test --reporter=x` is not `npm test`.
+	{
+		const { b, task } = fixture();
+		task.structuredEvidence = ev([{ command: 'npm test --reporter=spec', exitCode: 0 }]);
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), false, 'superset never satisfies');
+	}
+	// cd/env prefixes carry no identity: `cd /repo && npm test` matches `npm test`.
+	{
+		const { b, task } = fixture();
+		task.structuredEvidence = ev([{ command: 'cd /repo && npm test', exitCode: 0 }]);
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), true, 'cd prefix matches');
+	}
+	// R11: last-wins — final execution 0 after iterative failures verifies.
+	{
+		const { b, task } = fixture();
+		task.structuredEvidence = ev([{ command: 'npm test', exitCode: 1 }, { command: 'npm test', exitCode: 0 }]);
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), true, 'last-wins pass');
+	}
+	// R11 converse: last execution failed never verifies even if an earlier run passed.
+	{
+		const { b, task } = fixture();
+		task.structuredEvidence = ev([{ command: 'npm test', exitCode: 0 }, { command: 'npm test', exitCode: 1 }]);
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), false, 'last-wins fail vetoes');
+	}
+	// Prose exit-0 text is never evidence, even when the command actually ran without the harness.
 	{
 		const { b, task } = fixture();
 		task.structuredEvidence = { commands: [{ command: 'npm test', exitCode: 0 }], artifacts: [], sourceLength: 10, extractedAt: 'T' };
-		assert.equal(autoAcceptTask(b, 'W-1', ['tests completed'], { cleanExit: true, cwd: '/repo' }), true, 'observed exit 0 accepts without prose exit-0 mention');
+		assert.equal(autoAcceptTask(b, 'W-1', ['npm test exit 0'], { cleanExit: true, cwd: '/repo' }), false, 'commands rows alone (no executions) cannot verify');
 	}
 });
 

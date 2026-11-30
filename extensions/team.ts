@@ -3489,6 +3489,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				sessionId: task.sessionId!, completed: true, failed: !hostedDelivery.success,
 				cleanExit: hostedDelivery.success, terminalExitProof: true, status: hostedDelivery.status,
 				reportText: hostedDelivery.reportText, reason: hostedDelivery.error, observedCommands: hostedDelivery.observedCommands,
+				observedFailedCommands: hostedDelivery.observedFailedCommands, observedExecutions: hostedDelivery.observedExecutions,
 			} : probeLiveChildSession(task.sessionId!, {
 				parentSessionId: currentParentId, runId: task.runId, dispatchedAt: task.dispatchedAt,
 			});
@@ -3619,6 +3620,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						const extracted = extractStructuredEvidence(fullReportText, refs, {
 							observedCommands: probe.observedCommands,
 							observedFailures: probe.observedFailedCommands,
+							observedExecutions: probe.observedExecutions,
 							fullReportPath,
 						});
 						if (extracted.commands.length || extracted.artifacts.length || extracted.fullReportPath) {

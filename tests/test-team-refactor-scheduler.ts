@@ -130,6 +130,13 @@ async function runAll() {
 		for (let i = 0; i < 5; i++) {
 			const id = `W-job-${i + 1}`;
 			observeTask(b, `run-${id}`, `session-${id}`, 'completed');
+			// v1.3.1: machine settlement requires the criterion's own command observed exiting 0.
+			const completedTask = b.tasks.find(t => t.id === id);
+			if (completedTask) completedTask.structuredEvidence = {
+				commands: [], artifacts: [],
+				executions: [{ command: `Job ${i + 1}`, exitCode: 0, at: new Date().toISOString() }],
+				sourceLength: 1, extractedAt: new Date().toISOString(),
+			};
 			autoAcceptTask(b, id, ['exit 0'], { cleanExit: true });
 		}
 		assert.equal(b.tasks.filter(t => t.status === 'done').length, 5);
@@ -184,7 +191,7 @@ async function runAll() {
 		const b = newLedger();
 		const q = addRequest(b, 'Delivery objective', 'input:1');
 		addTasks(b, [
-			{ id: 'W-readonly', title: 'Inspect logs', role: 'cameron', requestIds: [q.id], dependsOn: [], readPaths: ['logs/app.log'], writePaths: [], acceptance: ['exit code 0'], reviewTier: 'deterministic', autoAccept: true },
+			{ id: 'W-readonly', title: 'Inspect logs', role: 'cameron', requestIds: [q.id], dependsOn: [], readPaths: ['logs/app.log'], writePaths: [], acceptance: ['cmd:verify-logs exit 0'], reviewTier: 'deterministic', autoAccept: true },
 			{ id: 'W-code', title: 'Refactor parser', role: 'bridges', requestIds: [q.id], dependsOn: [], readPaths: [], writePaths: ['src/parser.ts'], acceptance: ['unit tests pass'] },
 		], '/workspace');
 
@@ -195,6 +202,12 @@ async function runAll() {
 
 		// Worker finishes W-readonly: transitions to reported, then autoAccept verifies clean execution
 		b.tasks[0].status = 'reported';
+		// v1.3.1: deterministic settlement requires the criterion's own command observed exiting 0.
+		b.tasks[0].structuredEvidence = {
+			commands: [], artifacts: [],
+			executions: [{ command: 'verify-logs', exitCode: 0, at: new Date().toISOString() }],
+			sourceLength: 1, extractedAt: new Date().toISOString(),
+		};
 		const accepted = autoAcceptTask(b, 'W-readonly', ['Logs verified clean; exit code 0'], { cleanExit: true });
 		assert.equal(accepted, true);
 		assert.equal(b.tasks[0].status, 'done');
