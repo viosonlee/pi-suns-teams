@@ -1111,6 +1111,112 @@ export function uncoveredRequests(board: WorkLedger): WorkRequest[] {
 }
 
 /**
+ * Human-facing path tail: keep only the last two segments (src/auth/jwt.ts -> auth/jwt.ts) so bare-ID
+ * replacements stay short even when the ledger stores absolute paths.
+ */
+function humanPathTail(p: string): string {
+	const parts = String(p).replace(/\\/g, "/").split("/").filter(Boolean);
+	return parts.slice(-2).join("/") || String(p);
+}
+
+/**
+ * Phase A 交付 1: pure, IO-free human label for a ledger task. This is the ONLY shape the parent model
+ * should echo to the user; the internal id stays present (`内部号:`) so tool calls remain possible.
+ * Format: 「<title>」(涉及: <file1>, <file2>, 角色: <role>, 内部号: <id>)
+ */
+export function humanTaskLabel(task: WorkTask, opts?: { includeId?: boolean; maxFiles?: number }): string {
+	const includeId = opts?.includeId !== false;
+	const requested = opts?.maxFiles;
+	const maxFiles = typeof requested === "number" && Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : 2;
+	const rawTitle = String(task.title ?? "").trim() || "(untitled task)";
+	const title = rawTitle.length > 40 ? `${rawTitle.slice(0, 40)}…` : rawTitle;
+	const clean = (list: string[] | undefined): string[] => (list ?? []).filter(p => typeof p === "string" && p.trim() !== "");
+	const writers = clean(task.writePaths);
+	const paths = (writers.length > 0 ? writers : clean(task.readPaths)).map(humanPathTail);
+	const parts: string[] = [];
+	if (paths.length > 0) {
+		const shown = paths.slice(0, maxFiles);
+		const extra = paths.length - shown.length;
+		parts.push(`涉及: ${shown.join(", ")}${extra > 0 ? ` +${extra}` : ""}`);
+	}
+	parts.push(`角色: ${task.role}`);
+	if (includeId) parts.push(`内部号: ${task.id}`);
+	return `「${title}」(${parts.join(", ")})`;
+}
+
+/** Deterministic A/B option extraction from a blocker reason (no model call). */
+function humanReasonOptions(reason: string): string[] {
+	const found: string[] = [];
+	const re = /(?:^|[\s;；,，、|])([AB])\s*[)）.、:：]\s*([^;；|\n]{1,80})/g;
+	let match: RegExpExecArray | null;
+	while ((match = re.exec(reason)) !== null) {
+		const label = match[1];
+		const body = match[2].trim();
+		if (body && !found.some(f => f.startsWith(`${label}:`))) found.push(`${label}: ${body}`);
+	}
+	return found;
+}
+
+/**
+ * Phase A 交付 4: Chinese decision card the parent can forward to the user verbatim. Only materializes
+ * when there is something the user must decide: a blocked task, or an open user request with no live task.
+ * Internal ids are demoted to a trailing parenthetical.
+ */
+export function buildUserDecisionCard(board: WorkLedger): string | undefined {
+	const blocked = board.tasks.filter(t => t.status === "blocked");
+	const uncovered = uncoveredRequests(board);
+	if (blocked.length === 0 && uncovered.length === 0) return undefined;
+	const clip = (text: string, max: number): string => {
+		const s = String(text ?? "").replace(/\s+/g, " ").trim();
+		return s.length > max ? `${s.slice(0, max)}…` : s;
+	};
+	const featureOf = (task: WorkTask): string => {
+		const req = board.requests.find(r => task.requestIds.includes(r.id));
+		const text = clip(req?.text ?? "", 60);
+		const title = clip(task.title, 60);
+		return text ? `${text}（任务：${title}）` : title;
+	};
+	const items: string[] = [];
+	let index = 0;
+	for (const task of blocked) {
+		index++;
+		const reason = clip(task.reason ?? "", 120);
+		const options = humanReasonOptions(task.reason ?? "");
+		const decision = options.length >= 2
+			? `请选择：${options.join("；")}`
+			: "需要确认是否继续推进，以及希望如何调整（缩减范围 / 换方案 / 暂时搁置）";
+		const files = (task.writePaths.length > 0 ? task.writePaths : task.readPaths).filter(p => typeof p === "string" && p.trim() !== "").map(humanPathTail);
+		items.push([
+			`${index}) 功能：${featureOf(task)}`,
+			`   涉及文件：${files.length > 0 ? files.slice(0, 4).join(", ") + (files.length > 4 ? ` +${files.length - 4}` : "") : "未登记具体文件"}`,
+			`   卡点：${reason || "子任务报告受阻，但没有写明具体原因"}`,
+			`   需要你决定：${decision}`,
+			`   （内部号：${task.id}）`,
+		].join("\n"));
+	}
+	for (const req of uncovered) {
+		index++;
+		items.push([
+			`${index}) 功能：${clip(req.text, 60)}`,
+			`   涉及文件：尚未登记具体文件`,
+			`   卡点：这条需求目前没有任何在跑或待跑的任务承接`,
+			`   需要你决定：是否继续推进、以及期望的先后顺序`,
+			`   （内部号：${req.id}）`,
+		].join("\n"));
+	}
+	const done = board.tasks.filter(t => t.status === "done").length;
+	const live = board.tasks.filter(t => !terminalWork(t.status) && t.status !== "blocked").length;
+	return [
+		"【需要你决定的事】",
+		...items,
+		"",
+		"【进度概览】",
+		`- 已完成 ${done} 项，在办 ${live} 项，卡住待决定 ${blocked.length} 项，尚无任务承接的需求 ${uncovered.length} 项`,
+		"- 你回复时不需要引用任何内部编号，直接说功能名或需求即可。",
+	].join("\n");
+}
+
+/**
  * Batch 2 §2.4: deterministic, LLM-free input classification. Chatter that carries no work intent
  * (thanks / acknowledgment / pure status questions) is absorbed as kind:"feedback" so it never
  * enters the obligation backlog. Anything carrying an action signal stays "work". Biased towards
@@ -1196,7 +1302,9 @@ export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatc
 				const rest = t.acceptance.length - trimmed.length;
 				return JSON.stringify(rest > 0 ? [...trimmed, `(+${rest} more acceptance criteria — read the ledger/registration source for full text)`] : trimmed);
 			};
-			const fmtTask = (t: WorkTask) => `${t.id} [${t.status}] ${t.role}: ${JSON.stringify(t.title)} requests=${t.requestIds.join(",")} deps=${t.dependsOn.join(",")} reads=${JSON.stringify(t.readPaths)} writes=${JSON.stringify(t.writePaths)} acceptance=${fmtAcceptance(t)} reviewTier=${t.reviewTier ?? "unset"} autoAccept=${t.autoAccept ?? "unset"}${t.manualDispatch ? " hold=manualDispatch" : ""}${t.reviewerRole ? ` reviewerRole=${t.reviewerRole}` : ""}${t.sessionId ? ` child=${t.sessionId}` : ""}${t.reason ? ` reason=${JSON.stringify(t.reason)}` : ""}`;
+			// Phase A 交付 2: the human label leads the line (so the parent model can only echo human wording),
+			// the machine fields the scheduler parses stay verbatim after the ` | ` separator.
+			const fmtTask = (t: WorkTask) => `${humanTaskLabel(t)} | ${t.id} [${t.status}] ${t.role}: requests=${t.requestIds.join(",")} deps=${t.dependsOn.join(",")} reads=${JSON.stringify(t.readPaths)} writes=${JSON.stringify(t.writePaths)} acceptance=${fmtAcceptance(t)} reviewTier=${t.reviewTier ?? "unset"} autoAccept=${t.autoAccept ?? "unset"}${t.manualDispatch ? " hold=manualDispatch" : ""}${t.reviewerRole ? ` reviewerRole=${t.reviewerRole}` : ""}${t.sessionId ? ` child=${t.sessionId}` : ""}${t.reason ? ` reason=${JSON.stringify(t.reason)}` : ""}`;
 			if (openTasks.length <= 80) return openTasks.map(fmtTask);
 			// Prevent 500 KB–1 MB prompt/JSONL bloat on huge long-running boards while preserving all active & top dispatchable items.
 			const batchIds = new Set(batch.slice(0, 30).map(t => t.id));

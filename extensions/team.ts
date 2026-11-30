@@ -26,6 +26,7 @@ import {
 	reviewDispatchOwnershipProblem, setManualDispatchHold, releaseManualDispatchHold,
 	isMetadataSettlementTransition, decideCancelAction, validateSteerTarget, amendTask, formatHolderRejection, preserveManualDispatchOnReadyReturn, decideReviewPolicy,
 	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, REPORT_INLINE_CLIP,
+	humanTaskLabel, buildUserDecisionCard,
 	type WorkTask, type WorkLedger,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
@@ -429,6 +430,110 @@ export function parentWriteBlocked(input: { enabled: boolean; parentSoloWork: "d
 	if (input.isSubagent) return false;
 	if (input.parentSoloWork === "allow") return false;
 	return PARENT_WRITE_TOOLS.includes(String(input.toolName).toLowerCase());
+}
+
+/**
+ * Phase A 交付 2 helper: human label carrying blocker status + a short reason, e.g.
+ * 「标题」(涉及: a/b.ts, 角色: bridges, 内部号: W-12, 状态: blocked, 原因: …)
+ */
+export function humanTaskWithStatus(task: WorkTask, maxReason = 60): string {
+	const label = humanTaskLabel(task, { includeId: true });
+	const reason = (task.reason ?? "").replace(/\s+/g, " ").trim().slice(0, maxReason);
+	const fields = `状态: ${task.status}${reason ? `, 原因: ${reason}` : ""}`;
+	return label.endsWith(")") ? `${label.slice(0, -1)}, ${fields})` : `${label} ${fields}`;
+}
+
+/**
+ * Phase A 交付 2 helper: a goal nextTasks entry that is nothing but a ledger id ("W-12") is rewritten as the
+ * human label so the parent cannot echo a bare id. Anything else (prose, unknown id) is left verbatim.
+ */
+export function humanizeNextTaskEntry(entry: string, ledger?: WorkLedger): string {
+	if (!ledger) return entry;
+	const id = /^(W-rev-\d+|W-\d+|Q-\d+|D-\d+)$/.exec(String(entry).trim())?.[1];
+	if (!id) return entry;
+	const task = ledger.tasks.find(t => t.id === id);
+	return task ? humanTaskLabel(task) : entry;
+}
+
+/** Recursively collect every string value of a tool input payload (bounded depth). */
+function collectInputStrings(value: unknown, out: string[] = [], depth = 0): string[] {
+	if (depth > 6) return out;
+	if (typeof value === "string") { out.push(value); return out; }
+	if (Array.isArray(value)) { for (const item of value) collectInputStrings(item, out, depth + 1); return out; }
+	if (value && typeof value === "object") for (const item of Object.values(value as Record<string, unknown>)) collectInputStrings(item, out, depth + 1);
+	return out;
+}
+
+const HUMAN_QUESTION_TOOLS = ["ask_user", "request_human_intervention"];
+const INTERNAL_ID_SOURCE = "\\b((?:W-rev-\\d+|W-\\d+|Q-\\d+|D-\\d+|del_[a-z0-9_]+))\\b";
+
+/**
+ * Phase A 交付 3: deterministic hard brake on human-facing questions. A bare internal id (W-12) or a question
+ * without enough context is unreadable to the user and is exactly what produced the “W-112 天书” reports.
+ * No model call: pure regex/length rules over the tool input plus a ledger lookup for the ID context check.
+ */
+export function humanQuestionGuard(toolName: string, input: Record<string, unknown> | undefined, ledger: WorkLedger): { block: true; reason: string } | undefined {
+	const tool = String(toolName);
+	if (!HUMAN_QUESTION_TOOLS.includes(tool)) return undefined;
+	const questionText = collectInputStrings(input).join("\n");
+
+	// A) Bare internal ids: every cited id must be accompanied by its human title / file names.
+	const violations: string[] = [];
+	const idRe = new RegExp(INTERNAL_ID_SOURCE, "g");
+	let match: RegExpExecArray | null;
+	while ((match = idRe.exec(questionText)) !== null) {
+		const id = match[1];
+		const task = ledger.tasks.find(t => t.id === id);
+		const request = task ? undefined : ledger.requests.find(r => r.id === id);
+		const start = Math.max(0, match.index - 120);
+		const window = questionText.slice(start, match.index + id.length + 120);
+		if (!task && !request) {
+			violations.push(`- ${id}: not found in the ledger (ghost id — the user cannot resolve it either)`);
+			continue;
+		}
+		if (request) {
+			const key = request.text.slice(0, 20).trim();
+			if (key.length > 0 && window.includes(key)) continue;
+			violations.push(`- ${id} (request): text="${request.text.slice(0, 80)}", status=${request.status}`);
+			continue;
+		}
+		const titleKey = (task!.title ?? "").slice(0, 20).trim();
+		const basenames = [...task!.writePaths, ...task!.readPaths]
+			.map(p => String(p).replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? "")
+			.filter(name => name.length >= 3);
+		if ((titleKey.length > 0 && window.includes(titleKey)) || basenames.some(name => window.includes(name))) continue;
+		violations.push(`- ${id}: title="${task!.title}", files=[${[...task!.writePaths, ...task!.readPaths].slice(0, 3).join(", ")}], status=${task!.status}${task!.reason ? `, reason=${task!.reason.replace(/\s+/g, " ").slice(0, 80)}` : ""}`);
+	}
+	if (violations.length > 0) {
+		return {
+			block: true,
+			reason: `Blocked ${tool}: user does not recognize internal IDs. Ledger lookup →\n${violations.join("\n")}\nRewrite the question naming the feature + files instead of the ID, then retry.`,
+		};
+	}
+
+	// C) request_human_intervention: the escalation must say enough to be actionable.
+	if (tool === "request_human_intervention") {
+		const reason = typeof input?.reason === "string" ? input.reason.trim() : "";
+		if (reason.length < 20) {
+			return { block: true, reason: `Blocked request_human_intervention: "reason" is too short (${reason.length} chars). Explain what changed, the current state, and exactly what the user must decide (>=20 chars), without internal IDs.` };
+		}
+		return undefined;
+	}
+
+	// B) ask_user: every question and every option must carry a real explanation.
+	const questions = Array.isArray(input?.questions) ? input!.questions as Array<Record<string, unknown>> : [];
+	for (const [index, question] of questions.entries()) {
+		if (!question || typeof question !== "object") continue;
+		const detail = typeof question.detail === "string" ? question.detail.trim() : "";
+		if (detail.length < 30) {
+			return { block: true, reason: `Blocked ask_user: question ${index + 1} is missing a usable detail (got ${detail.length} chars). Each question must carry a detail (>=30 chars) explaining what changed / current state / why a decision is needed.` };
+		}
+		const options = Array.isArray(question.options) ? (question.options as Array<Record<string, unknown>>).filter(o => o && typeof o === "object" && String(o.value ?? "") !== "custom" && String(o.label ?? "") !== "custom") : [];
+		if (options.length > 0 && !options.some(o => typeof o.detail === "string" && o.detail.trim().length >= 20)) {
+			return { block: true, reason: `Blocked ask_user: question ${index + 1} offers options without explaining their impact (got ${options.length} option(s), none with detail >=20 chars). Say what each choice changes for the user.` };
+		}
+	}
+	return undefined;
 }
 
 function hashFile(absolutePath: string): string {
@@ -1449,7 +1554,7 @@ export function shouldContinue(
 	return { action: "continue" };
 }
 
-export function goalContinuePrompt(state: TeamState, cfg: TeamConfig): string {
+export function goalContinuePrompt(state: TeamState, cfg: TeamConfig, ledger?: WorkLedger): string {
 	const goal = state.goal;
 	if (!goal) return "";
 	const last = goal.audits.at(-1);
@@ -1459,7 +1564,7 @@ export function goalContinuePrompt(state: TeamState, cfg: TeamConfig): string {
 		goal.acceptance.length > 0 ? `验收条件：${goal.acceptance.map((a, i) => `${i + 1}) ${a}`).join(" ")}` : "验收条件：未显式列出，按总目标判断",
 		`当前轮次：${goal.rounds}（无轮数上限）`,
 		last ? `上轮主会话 CP 结论：${last.verdict} — ${last.summary.length > 300 ? `${last.summary.slice(0, 300)}…` : last.summary}` : "尚未有主会话 CP 审核结论",
-		goal.nextTasks.length > 0 ? `本轮待执行：${goal.nextTasks.slice(0, 12).map((t) => `• ${t}`).join(" ")}${goal.nextTasks.length > 12 ? ` (+${goal.nextTasks.length - 12} more in ledger)` : ""}` : "本轮待执行：按总目标差距继续分工（常规实现→bridges，有界分析/复审/难实现→booker 可直接派，测试→ayton，文档→cameron）",
+		goal.nextTasks.length > 0 ? `本轮待执行：${goal.nextTasks.slice(0, 12).map((t) => `• ${humanizeNextTaskEntry(t, ledger)}`).join(" ")}${goal.nextTasks.length > 12 ? ` (+${goal.nextTasks.length - 12} more in ledger)` : ""}` : "本轮待执行：按总目标差距继续分工（常规实现→bridges，有界分析/复审/难实现→booker 可直接派，测试→ayton，文档→cameron）",
 		"主会话就是 CP（parent）：全局决策、规划、DAG、调度与最终验收都在主会话；子 cp 只是可选第二意见/consultant，不是每轮必需，也不作为派活前置。",
 		"要求：先核对实际产物和证据（不要采信口头声明），再把任务派给合适的 Worker；能并行的并行；优先用 resume 复用原 Worker 会话。",
 		buildParallelWorktreePolicy(),
@@ -3890,7 +3995,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			// Batch 2 §2.4: drain mode relaxes the yield pressure — no new dispatch is allowed, so the
 			// parent may legitimately end its turn while in-flight children settle.
 			if (ready.length > 0 && !state.draining) {
-				const sample = ready.slice(0, 6).map(t => `${t.id}(${t.role})`).join(", ");
+				const sample = ready.slice(0, 6).map(t => humanTaskLabel(t, { maxFiles: 1 })).join(", ");
 				const extra = ready.length > 6 ? ` (+${ready.length - 6} more)` : "";
 				return {
 					block: true,
@@ -3905,7 +4010,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				return !(rev && (rev.status === "ready" || rev.status === "running" || rev.status === "queued"));
 			});
 			if (actionableReported.length > 0) {
-				const sample = actionableReported.slice(0, 6).map(t => `${t.id}(${t.role})`).join(", ");
+				const sample = actionableReported.slice(0, 6).map(t => humanTaskLabel(t, { maxFiles: 1 })).join(", ");
 				const extra = actionableReported.length > 6 ? ` (+${actionableReported.length - 6} more)` : "";
 				return {
 					block: true,
@@ -3917,7 +4022,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				const digest = blockers.map(b => `${b.id}:${b.status}:${(b.reason || "").slice(0, 60)}`).sort().join("|");
 				if (digest !== yieldedBlockerWarnedDigest) {
 					yieldedBlockerWarnedDigest = digest;
-					const summary = blockers.slice(0, 6).map(b => `${b.id}[${b.status}]${b.reason ? `(${b.reason.slice(0, 60)})` : ""}`).join("; ");
+					const summary = blockers.slice(0, 6).map(b => humanTaskWithStatus(b)).join("; ");
 					const extra = blockers.length > 6 ? ` (+${blockers.length - 6} more)` : "";
 					return {
 						block: true,
@@ -5287,12 +5392,15 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 		if (!state.enabled) return;
 		refreshNativeNotifications(ctx);
+		// Phase A 交付 3: hard brake on human-facing questions that cite bare internal ids or lack context.
+		const humanGuard = humanQuestionGuard(toolName, event.input as Record<string, unknown> | undefined, board());
+		if (humanGuard) return humanGuard;
 		const ledgerGuard = ledgerChannelGuard(toolName, event.input as Record<string, unknown> | undefined);
 		if (ledgerGuard) return ledgerGuard;
 		// Parent role policy: the orchestrator does not implement/test/document inline.
 		if (parentWriteBlocked({ enabled: state.enabled, parentSoloWork: cfg.parentSoloWork, isSubagent: isSubagentSession, toolName })) {
 			const open = board().tasks.filter(t => !terminalWork(t.status) && t.role !== "parent");
-			const sample = open.slice(0, 10).map(t => `${t.id}:${t.role}`).join(", ");
+			const sample = open.slice(0, 10).map(t => humanTaskLabel(t, { maxFiles: 1 })).join(", ");
 			const extra = open.length > 10 ? ` (+${open.length - 10} more)` : "";
 			return {
 				block: true,
@@ -5303,7 +5411,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const input = event.input as Record<string, unknown>;
 			const ready = allReadyTasksToDispatch();
 			if (input.wait === true && ready.length > 0) {
-				const sample = ready.slice(0, 10).map(t => `${t.id}(${t.role})`).join(", ");
+				const sample = ready.slice(0, 10).map(t => humanTaskLabel(t, { maxFiles: 1 })).join(", ");
 				const extra = ready.length > 10 ? ` (+${ready.length - 10} more)` : "";
 				return {
 					block: true,
@@ -5774,7 +5882,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				{
 					type: "custom_message" as const,
 					customType: "team-goal-continue",
-					content: `${goalContinuePrompt(state, cfg)}\n\n${currentLedgerPrompt()}`, 
+					content: `${goalContinuePrompt(state, cfg, board())}\n\n${currentLedgerPrompt()}`, 
 					display: false,
 				},
 			],
@@ -6156,6 +6264,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				const drainNote = state.draining ? `\n\n[DRAIN MODE ACTIVE since ${state.draining.at}] No new tasks will launch (auto-dispatch and team_dispatch gated); in-flight children settle normally. /team resume or clear draining to continue.` : "";
 				const extra = (autoDispatched.length > 0 ? `\n\n[TEAM SCHEDULER] Auto-dispatched ${autoDispatched.length} subagents: ${autoDispatched.join(", ")}.` : "") + (rolledBackToDraft.length ? `\n\n[ROLLBACK-TO-DRAFT] Auto-dispatch fully failed for ${rolledBackToDraft.join(", ")} — the batch returned to draft (no IDs burned into failed/retry rows). Fix the cause, then team_tasks action "publish" to retry.` : "") + drainNote;
 				const curBoard = board();
+				// Phase A 交付 4: a decision card the parent can forward to the user verbatim (blocked tasks and
+				// unclaimed requests only), appended on the two actions the parent reads most often.
+				const decisionCard = params.action === "list" || params.action === "update" ? buildUserDecisionCard(curBoard) : undefined;
+				const decisionNote = decisionCard ? `\n\n【可直接转发给用户的进度与决策摘要】\n${decisionCard}` : "";
 				// Batch 3 §2b: unified read-only lifecycle view, injected with this host's honest
 				// liveness probe. Pure assembly (buildChildLifecycleView) never mutates state and never
 				// triggers the pump; terminated stays null (unknown confidence) when neither native
@@ -6192,7 +6304,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						lifecycle: lifecycleView,
 					}
 					: { ledger: structuredClone(curBoard), dispatchable: schedulableBatch().map(t => t.id), autoDispatched, draining: state.draining ?? null, lifecycle: lifecycleView };
-				return { content: [{ type: "text" as const, text: `${responseText}${pruneSummary}${extra}` }], details: detailsPayload };
+				return { content: [{ type: "text" as const, text: `${responseText}${pruneSummary}${extra}${decisionNote}` }], details: detailsPayload };
 			} catch (error) {
 				return { content: [{ type: "text" as const, text: `team_tasks rejected; ledger unchanged: ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: {} };
 			}
