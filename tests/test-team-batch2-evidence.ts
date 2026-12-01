@@ -108,11 +108,11 @@ test('autoAcceptTask v1.3.1: bare exit criteria fail closed; only criterion-boun
 		task.structuredEvidence = ev([{ command: 'npm test --reporter=spec', exitCode: 0 }]);
 		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), false, 'superset never satisfies');
 	}
-	// cd/env prefixes carry no identity: `cd /repo && npm test` matches `npm test`.
+	// A leading cd changes the execution context and cannot satisfy the bare npm test contract.
 	{
 		const { b, task } = fixture();
 		task.structuredEvidence = ev([{ command: 'cd /repo && npm test', exitCode: 0 }]);
-		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), true, 'cd prefix matches');
+		assert.equal(autoAcceptTask(b, 'W-1', ['delivery complete'], { cleanExit: true, cwd: '/repo' }), false, 'cd prefix does not inherit the bare criterion');
 	}
 	// R11: last-wins — final execution 0 after iterative failures verifies.
 	{

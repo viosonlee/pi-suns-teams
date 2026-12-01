@@ -216,10 +216,10 @@ export function isHostedSubagent(sessionId: string, options: Pick<HostedRunnerOp
  */
 export function hasHostedTerminalSnapshotOnDisk(
 	sessionId: string,
-	options: Pick<HostedRunnerOptions, "agentDir" | "parentSessionId" | "parentSessionFile" | "state"> & { reportNotBefore?: string; runId?: string } = {},
+	options: Pick<HostedRunnerOptions, "agentDir" | "parentSessionId" | "parentSessionFile" | "state"> & { reportNotBefore?: string; runId?: string; requireTerminalProof?: boolean } = {},
 ): boolean {
 	const disk = diskSnapshot(sessionId, options);
-	if (disk.kind === "invalid") return true;
+	if (disk.kind === "invalid") return !options.requireTerminalProof;
 	if (disk.kind !== "found" || !disk.assistant) return false;
 	const assistant = disk.assistant;
 	const key = keyOf(sessionId, options);
@@ -229,6 +229,7 @@ export function hasHostedTerminalSnapshotOnDisk(
 	if (notBefore !== undefined && (!Number.isFinite(at) || at < notBefore)) return false;
 	if (attempt?.resumed && assistant.id === attempt.baselineAssistantId) return false;
 	const stopReason = assistant.message?.stopReason;
+	if (options.requireTerminalProof) return ["stop", "aborted", "error", "length"].includes(stopReason ?? "");
 	return stopReason !== "toolUse";
 }
 function assistantText(entry: SessionEntryLike): string {

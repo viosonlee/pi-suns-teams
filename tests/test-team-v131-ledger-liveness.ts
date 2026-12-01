@@ -59,11 +59,14 @@ const src = readFileSync(join(root, "extensions", "team.ts"), "utf8");
 // ─── 4. Validation still gates IO: targets are checked before any send/stop ──
 {
 	const steerValidateIdx = src.indexOf('if (!check.ok) throw new Error(`steer ${String(raw.id)}: ${check.reason}`);');
-	const steerSendIdx = src.indexOf('await executeFn("send_session_message"');
+	const steerSendIdx = src.indexOf('await hostedOptions(ctx).executeTool("send_session_message"');
 	assert.ok(steerValidateIdx > 0 && steerValidateIdx < steerSendIdx,
 		"steer target validation must precede the host send");
+	const cancelEvidenceIdx = src.indexOf("evidence referencing explicit user authority is required");
+	const stopIdx = src.indexOf("stopIo.set(String(raw.id)");
+	assert.ok(cancelEvidenceIdx > 0 && cancelEvidenceIdx < stopIdx,
+		"all cancel entries must be validated before the first child stop");
 	const provenanceIdx = src.indexOf("verifyHostedChildProvenance(sessionId, provParent).ok");
-	const stopIdx = src.indexOf('await executeFn("manage_subsession"');
 	assert.ok(provenanceIdx > 0 && provenanceIdx < stopIdx,
 		"provenance verification must precede any stop attempt");
 	console.log("  ✓ validation still gates host IO (no sends/stops before target checks)");

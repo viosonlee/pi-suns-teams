@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import teamExtension, { defaultConfig, initialState } from '../extensions/team.ts';
+import { newLedger, addRequest, addTasks } from '../team-ledger.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'team-recovery-hooks-'));
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -22,7 +23,12 @@ let seq = 0;
 // Synthetic reports must be after fresh dispatch, not dated before the current attempt.
 const fixtureEpoch = Date.now() + 1000;
 const stamp = (n: number) => new Date(fixtureEpoch + n * 1000).toISOString();
-function childFixture(final = true, newerRunning = false) {
+function childFixture(
+  final = true,
+  newerRunning = false,
+  executionOnlyEvidence = false,
+  finalText = 'Final report: fixture.txt:1 verified. Tests: 1/1 passed. Review the evidence before acceptance.',
+) {
   const entries: any[] = [
     { type: 'session', version: 3, id: childId, cwd: '/fixture', timestamp: stamp(0) },
     { type: 'custom', id: 'meta', parentId: null, timestamp: stamp(1), customType: 'pi-web:subagent', data: { version: 1, parentSessionId: parentId, profile: 'bridges' } },
@@ -31,11 +37,17 @@ function childFixture(final = true, newerRunning = false) {
     { type: 'message', id: 'abort', parentId: 'u1', timestamp: stamp(4), message: { role: 'assistant', stopReason: 'aborted', content: [], timestamp: Date.parse(stamp(4)) } },
     { type: 'custom', id: 'stale', parentId: 'abort', timestamp: stamp(5), customType: 'pi-web:subagent-result', data: { version: 1, status: 'aborted', error: 'Manually stopped', completedAt: stamp(5) } },
   ];
-  if (final) entries.push(
-    { type: 'message', id: 'u2', parentId: 'stale', timestamp: stamp(6), message: { role: 'user', content: 'Continue and report.', timestamp: Date.parse(stamp(6)) } },
-    { type: 'message', id: 'report', parentId: 'u2', timestamp: stamp(7), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Final report: fixture.txt:1 verified. Tests: 1/1 passed. Review the evidence before acceptance.' }], timestamp: Date.parse(stamp(7)) } },
-  );
-  if (newerRunning) entries.push({ type: 'custom', id: 'new-running', parentId: final ? 'report' : 'stale', timestamp: stamp(8), customType: 'pi-web:subagent-status', data: { version: 1, status: 'running' } });
+  if (final) {
+    entries.push({ type: 'message', id: 'u2', parentId: 'stale', timestamp: stamp(6), message: { role: 'user', content: 'Continue and report.', timestamp: Date.parse(stamp(6)) } });
+    if (executionOnlyEvidence) {
+      entries.push(
+        { type: 'message', id: 'exec-call', parentId: 'u2', timestamp: stamp(7), message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'call-npm', name: 'bash', arguments: { command: 'npm test' } }], timestamp: Date.parse(stamp(7)) } },
+        { type: 'message', id: 'exec-result', parentId: 'exec-call', timestamp: stamp(8), message: { role: 'toolResult', toolName: 'bash', toolCallId: 'call-npm', isError: false, content: [{ type: 'text', text: 'All tests passed.' }], timestamp: Date.parse(stamp(8)) } },
+      );
+    }
+    entries.push({ type: 'message', id: 'report', parentId: executionOnlyEvidence ? 'exec-result' : 'u2', timestamp: stamp(9), message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: finalText }], timestamp: Date.parse(stamp(9)) } });
+  }
+  if (newerRunning) entries.push({ type: 'custom', id: 'new-running', parentId: final ? 'report' : 'stale', timestamp: stamp(10), customType: 'pi-web:subagent-status', data: { version: 1, status: 'running' } });
   writeFileSync(childPath, entries.map(e => JSON.stringify(e)).join('\n') + '\n');
   return readFileSync(childPath, 'utf8');
 }
@@ -213,6 +225,36 @@ try {
     childFixture(); for (const h of [harness(interruptedSeed(), false), harness(interruptedSeed(), true, true)]) {
       await h.start(); await h.emit('tool_result', interruptedResult()); await h.emit('before_agent_start', { systemPrompt: 'Base' }); assert.equal(h.reported().length, 0);
     }
+  });
+  await test('execution-only reports persist harness commands before computing acceptance', async () => {
+    childFixture(true, false, true, 'Execution completed.');
+    const state = initialState(defaultConfig());
+    state.enabled = true;
+    state.startedAt = stamp(0);
+    state.ledger = newLedger();
+    const request = addRequest(state.ledger, 'verify execution evidence', 'test');
+    const [task] = addTasks(state.ledger, [{
+      id: 'W-execution-only', title: 'Verify execution evidence', role: 'ayton',
+      requestIds: [request.id], dependsOn: [], readPaths: [], writePaths: [],
+      acceptance: ['cmd:npm test exit code 0'], reviewTier: 'none',
+    }], root);
+    Object.assign(task, {
+      status: 'uncertain', sessionId: childId, dispatchedAt: stamp(0),
+      executionTransport: 'native', runId: 'execution-only-run',
+    });
+    const h = harness([{ type: 'custom', id: 'execution-ledger', customType: 'team-state', data: state }]);
+    await h.start();
+    await h.emit('before_agent_start', { systemPrompt: 'Base' });
+    assert.equal(h.state().ledger.tasks.find((item: any) => item.id === 'W-execution-only').status, 'uncertain');
+    const completion = { type: 'custom', id: 'finished', parentId: 'report', timestamp: stamp(10),
+      customType: 'pi-web:subagent-result', data: { version: 1, status: 'completed', runId: task.runId } };
+    writeFileSync(childPath, readFileSync(childPath, 'utf8') + JSON.stringify(completion) + '\n');
+    await h.emit('before_agent_start', { systemPrompt: 'Base' });
+    const live = h.state().ledger.tasks.find((item: any) => item.id === 'W-execution-only');
+    assert.equal(live.status, 'reported', 'an uncertain child with a fresh completed report reconciles to reported');
+    assert.equal(live.structuredEvidence?.executions?.[0]?.command, 'npm test');
+    assert.equal(live.structuredEvidence?.executions?.[0]?.exitCode, 0);
+    assert.ok((live.acceptanceAudit ?? []).some((line: string) => line.startsWith('PASS')));
   });
   console.log(`\nRecovery hooks passed: ${pass}`);
 } finally {

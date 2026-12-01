@@ -117,6 +117,23 @@ export interface WorkLedger {
 	reviewRecords?: ReviewRecord[];
 }
 export const terminalWork = (status: WorkStatus | RequestStatus): boolean => ["done", "cancelled", "superseded"].includes(status);
+
+/** 受入を否定している機械監査行を返す。 */
+export function acceptanceAuditFailures(task: Pick<WorkTask, "acceptanceAudit">): string[] {
+	return Array.isArray(task.acceptanceAudit)
+		? task.acceptanceAudit.filter(line => /^FAIL /.test(line))
+		: [];
+}
+
+/** 新規派発がなくても、実行中の子を定期照合する必要があるか。 */
+export function needsLifecycleReconciliation(board: WorkLedger): boolean {
+	return board.tasks.some(task =>
+		!terminalWork(task.status)
+		&& (task.status === "running" || task.status === "uncertain" || task.status === "reviewing")
+		&& Boolean(task.runId || task.sessionId),
+	);
+}
+
 export const liveWork = (status: WorkStatus): boolean => status === "running" || status === "uncertain" || status === "reviewing";
 /**
  * Concurrency-slot occupancy. A task waiting for review is NOT executing anything,
@@ -1217,8 +1234,8 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 		// if the parent genuinely judges the criterion inapplicable, the honest route is amend/supersede
 		// (changing what was asked), not certifying contrary evidence. Tasks with NO audit (pure prose
 		// acceptance, review tasks, legacy deliveries) keep full parental judgement.
-		if (!isReviewTask(task) && Array.isArray(task.acceptanceAudit) && task.acceptanceAudit.some(line => /^FAIL /.test(line))) {
-			const failedLines = task.acceptanceAudit.filter(line => /^FAIL /.test(line));
+		const failedLines = acceptanceAuditFailures(task);
+		if (!isReviewTask(task) && failedLines.length) {
 			throw new Error(
 				`${task.id}: acceptance BLOCKED — the delivery's machine audit records FAIL verdict(s); evidence-driven acceptance cannot certify contradicting machine facts:\n` +
 				failedLines.map(l => `  ✗ ${l}`).join("\n") +
@@ -1712,29 +1729,21 @@ export function commandMatchesShellLine(cmd: string, line: string): boolean {
 }
 
 /**
- * Drop leading environment-prefix segments from a shell line's segment list:
- * `cd path` directory changes and `VAR=value` environment assignments carry no outcome identity
- * of their own — `cd /repo && npm test` and `npm test` are the same acceptance command.
- */
-function outcomeSegments(line: string): string[] {
-	return shellSegments(line).filter(seg => !/^cd\s+\S+$/.test(seg) && !/^[A-Za-z_][A-Za-z0-9_]*=\S*$/.test(seg));
-}
-
-/**
- * Does the criterion command match this observed execution line? Whole-line strict match after
- * stripping `cd`/`VAR=` environment prefixes on BOTH sides. Nothing is a substring of anything:
- * `npm test --reporter=x` never satisfies `npm test` and vice versa.
+ * 受入条件のコマンドが実際の実行行と一致するか。
+ *
+ * 正規化後のシェル行全体を実行主体として扱う。`&&`、`;`、`||`、`|` と先頭の `cd`・
+ * 環境変数は、実行内容や実行場所を変えるため保持する。`false; true` の成功を
+ * `false && true` の成功として扱わず、別ディレクトリで実行したコマンドにも成功を継承させない。
  */
 export function executionMatchesCriterionCommand(criterionCommand: string, executionLine: string): boolean {
-	const want = outcomeSegments(criterionCommand);
-	const got = outcomeSegments(executionLine);
-	if (!want.length || !got.length) return false;
-	if (want.length !== got.length) return false;
-	return want.every((seg, i) => seg === got[i]);
+	const want = criterionCommand.trim();
+	const got = executionLine.trim();
+	return Boolean(want && got && want === got);
 }
 
 /** The machine-assertion exit-code phrase, used both for detection and for command extraction. */
 const EXIT_ASSERTION_RE = /exit(?:ed|s)?(?:\s+with)?(?:\s+(?:code|status))?\s*[:=]?\s*0\b/i;
+const EXIT_ASSERTION_SUFFIX_RE = new RegExp("(?:^|\\s|\\()(?:with\\s+)?" + EXIT_ASSERTION_RE.source + "\\s*\\)?[.!]?\\s*$", "i");
 
 /**
  * Extract the REQUIRED command identity from an exit-code acceptance criterion.
@@ -1744,41 +1753,22 @@ const EXIT_ASSERTION_RE = /exit(?:ed|s)?(?:\s+with)?(?:\s+(?:code|status))?\s*[:
  * and `<command> exit code 0` composite forms (stripping imperative filler verbs and cd/env prefixes).
  */
 export function extractAssertionCommand(criterion: string): string | undefined {
-	const text = normalizeCommandText(criterion);
-	if (!text || !EXIT_ASSERTION_RE.test(text)) return undefined;
-	// Parenthetical exit assertions (`cmd (exit code 0)`) are commentary, not command identity.
-	// After EXIT_ASSERTION_RE strips the assertion words, dangling `(`/`)` fragments may survive
-	// (`npm test (`) — real commands never end in an unmatched bracket, so those fragments go too.
-	const deParen = (v: string): string => normalizeCommandText(
-		v.replace(/\(\s*(?:exits?[^)]*|with[^)]*exit[^)]*)\)/gi, " ")
-			.replace(/\(\s*\)/g, " ")
-			.replace(/[()\[\]]+\s*$/, " ")
-			.replace(/^\s*[()\[\]]+/, " "),
-	);
-	// 1. Explicit machine contract: `cmd:npm test exit code 0` (prefix anchored).
-	const cmdPrefix = text.match(/^cmd\s*:\s*(.+)$/i);
-	if (cmdPrefix) {
-		const body = deParen(cmdPrefix[1].replace(EXIT_ASSERTION_RE, ""));
-		const cleaned = cleanCriterionCommandText(body);
-		if (cleaned) return cleaned;
-	}
-	// 2. A backticked command anywhere in the criterion is the identity: "`npm test` exits with code 0".
-	const backtick = text.match(/`([^`\n]{2,300})`/);
-	if (backtick) {
-		const cleaned = cleanCriterionCommandText(backtick[1]);
-		if (cleaned) return cleaned;
-	}
-	// 3. Free-form: the words before the exit phrase are the command candidate. Prose heads
-	// ("tests pass with…") fail closed — they name no executable command.
-	const head = deParen(text.replace(EXIT_ASSERTION_RE, "\u0000").split("\u0000")[0] ?? "");
+	const text = criterion.trim();
+	const suffix = EXIT_ASSERTION_SUFFIX_RE.exec(text);
+	if (!suffix) return undefined;
+	const head = text.slice(0, suffix.index).trim();
+	const explicit = /^cmd\s*:\s*/i.exec(head);
+	if (explicit) return head.slice(explicit[0].length).trim() || undefined;
 	const cleaned = cleanCriterionCommandText(head);
+	const backtick = /^`([^`]+)`$/.exec(cleaned);
+	if (backtick) return backtick[1].trim() || undefined;
 	if (!cleaned || readsAsProse(cleaned)) return undefined;
 	return cleaned;
 }
 
 /** Strip filler verbs/punctuation/prefixes from a raw criterion command candidate. */
 function cleanCriterionCommandText(raw: string): string {
-	let s = normalizeCommandText(raw).replace(/[`"']/g, "").replace(/[.;:]+$/, "").trim();
+	let s = raw.trim();
 	// Drop leading filler phrases that never belong to the executed command itself.
 	s = s.replace(/^(?:the\s+)?(?:command\s+|cmd\s+)/i, "");
 	// Drop leading imperative verbs the parent uses in prose (run/runs/ran/execute…/verify…/ensure…).
@@ -1788,8 +1778,7 @@ function cleanCriterionCommandText(raw: string): string {
 		if (stripped === s) break;
 		s = stripped;
 	}
-	// Environment prefixes carry no outcome identity; drop them consistently with the matcher.
-	return outcomeSegments(s).join(" && ");
+	return s;
 }
 
 /** Prose tokens that never appear as standalone words inside a real shell command. */
@@ -1885,11 +1874,11 @@ export function computeAcceptanceAudit(
 				if (!st.isFile() || st.size <= 0) {
 					detail = `${resolvedPath} is missing, empty, or not a regular file`;
 				} else {
-					// v1.3.1 freshness binding: when the attempt's dispatch time is known, the artifact
-					// must have been (re)written during THIS attempt — a pre-existing same-named file
-					// never satisfies the assertion. 2s epsilon covers coarse filesystem timestamps.
+					// 派発時刻が判明している場合、成果物は今回の試行中に更新されていなければならない。
+					// 秒精度しかないファイルシステムでも同一秒内の更新を証明できるよう秒単位で比較し、
+					// それより前の秒のタイムスタンプは必ず拒否する。
 					const dispatchedMs = inputs.dispatchedAt ? Date.parse(inputs.dispatchedAt) : Number.NaN;
-					if (Number.isFinite(dispatchedMs) && st.mtimeMs < dispatchedMs - 2000) {
+					if (Number.isFinite(dispatchedMs) && Math.floor(st.mtimeMs / 1000) < Math.floor(dispatchedMs / 1000)) {
 						detail = `${resolvedPath} predates this attempt's dispatch (mtime ${new Date(st.mtimeMs).toISOString()} < dispatchedAt ${inputs.dispatchedAt}); pre-existing files never satisfy artifact assertions`;
 					} else {
 						verified = true;
@@ -2796,6 +2785,13 @@ export function recordReview(
 			throw new ReviewReceiptOriginError(`${reviewTask.id}: caller-supplied STALE is not authoritative while the current attempt still matches delivery ${pinnedVersion}. STALE is derived by the ledger from delivery/fingerprint drift or a newer executing owner; no status or lease was changed.`, submitted);
 		}
 	}
+	if (resolution.kind === "current" && effective === "PASS" && !reviewTask.reviewAdvisory) {
+		const auditFailures = acceptanceAuditFailures(workerTask);
+		if (auditFailures.length) {
+			effective = "INCOMPLETE";
+			reasons.push(...auditFailures);
+		}
+	}
 	incoming.verdict = effective;
 	incoming.observedDeliveryVersion = liveVersion;
 	incoming.reasons = reasons.filter(Boolean);
@@ -3473,7 +3469,7 @@ export interface AmendInput {
 	by?: string;
 }
 
-export function amendTask(board: WorkLedger, input: AmendInput): WorkTask {
+export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cwd()): WorkTask {
 	const task = board.tasks.find(t => t.id === input.id);
 	if (!task) throw new Error(`Unknown task id: ${String(input.id)}.`);
 	const guard = canAmendTask(task);
@@ -3525,6 +3521,8 @@ export function amendTask(board: WorkLedger, input: AmendInput): WorkTask {
 		// Release finished-attempt identity so a fresh child may launch; review obligations and
 		// deliveryVersion/artefactFingerprint STALE protection are pinned to the NEW deliveryVersion.
 		delete task.runId; delete task.sessionId; delete task.dispatchedAt;
+		delete task.structuredEvidence;
+		delete task.acceptanceAudit;
 		// Batch 1 review H1: preserve the manual-dispatch hold on this return-to-ready so schedulerPump
 		// cannot steal the re-dispatch (same guard as the updateTask requeue path). The durable origin
 		// recorded in evidence at dispatch time is the source of truth.
@@ -3548,6 +3546,7 @@ export function amendTask(board: WorkLedger, input: AmendInput): WorkTask {
 		if (!Array.isArray(input.acceptance) || !input.acceptance.length || !input.acceptance.every(a => typeof a === "string" && a.trim())) {
 			throw new Error(`${task.id}: acceptance must be a non-empty array of non-empty strings.`);
 		}
+		priorValues.acceptanceAudit = task.acceptanceAudit;
 		task.acceptance = input.acceptance.map(a => a.trim());
 		changed.push("acceptance");
 	}
@@ -3601,6 +3600,16 @@ export function amendTask(board: WorkLedger, input: AmendInput): WorkTask {
 		changed.push("dependsOn");
 	}
 	if (!changed.length) throw new Error(`${task.id}: amend changed nothing; supply at least one mutable field.`);
+
+	if (input.acceptance !== undefined && !input.retryAsRework && (task.status === "reported" || task.status === "reviewing")) {
+		const verdicts = computeAcceptanceAudit(task.acceptance, {
+			executions: task.structuredEvidence?.executions ?? [],
+			cwd,
+			dispatchedAt: task.dispatchedAt,
+			worktreePath: task.worktreePath,
+		});
+		task.acceptanceAudit = verdicts.length ? acceptanceAuditLines(verdicts) : undefined;
+	}
 
 	task.briefHistory = [...(task.briefHistory ?? []), {
 		at, reason: input.reason, by: input.by,

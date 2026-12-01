@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { join, isAbsolute, resolve, relative, dirname, sep } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	newLedger, addRequest, addTasks, addBacklog, updateTask, resolveRequest, terminalWork, liveWork, occupiesSlot,
+	newLedger, addRequest, addTasks, addBacklog, updateTask, resolveRequest, terminalWork, needsLifecycleReconciliation, liveWork, occupiesSlot,
 	readyTasks, dispatchBatch, markDispatched, observeTask, completionBlockers, ledgerPrompt, moveTask, archivePrompt, classifyUserInput,
 	taskConflict, reviewingReadAllowed, autoWorktreeEligible, parseTeamTaskId, isDeterministic, isReviewExempt, isReviewTask, autoAcceptTask, createReviewerTask, nextDispatchableTasks,
 	reviewerTaskId, completeReviewTask, publishTasks, overlap, recordReview, deliveryVersionOf, reviewRecordsOf,
@@ -96,7 +96,7 @@ const TEAM_EXTENSION_PATH = (() => {
 })();
 
 export const DEFAULT_TARGET_CONCURRENCY = 20;
-export const PI_TEAMS_VERSION = "1.3.1";
+export const PI_TEAMS_VERSION = "1.3.2";
 export const PI_TEAMS_REPO_DEFAULT = "viosonlee/pi-suns-teams";
 
 /** Numeric dotted-version comparison (pre-release suffixes ignored). Returns >0 when a > b. */
@@ -3464,7 +3464,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		// Include tasks already marked "reported" by the pi-web notification loop above: without this
 		// the probe branch is skipped, no reviewer task is ever created, and the task stalls in
 		// "reported" forever (neither reviewed nor done). Reviewer creation below is idempotent.
-		const runningTasks = board().tasks.filter(t => (t.status === "running" || t.status === "reported") && t.sessionId);
+		const runningTasks = board().tasks.filter(t => (t.status === "running" || t.status === "uncertain" || t.status === "reported") && t.sessionId);
 		for (const task of runningTasks) {
 			const isRevTask = task.id.startsWith("W-rev-") || !!task.parentTaskId;
 			if (task.status === "reported" && !isRevTask) {
@@ -3482,7 +3482,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			}
 			// A child whose process this runner still owns is settled by handleNativeChildComplete on exit
 			// (quota fallback, exit code, log tail); probing its half-written file here would pre-empt that.
-			if (task.status === "running" && isSubagentActive(task.sessionId!)) continue;
+			if (task.status !== "reported" && isSubagentActive(task.sessionId!)) continue;
 			const hostedDelivery = task.executionTransport === "hosted" ? hostedCompleted.get(hostedKey(task.sessionId!, task.runId)) : undefined;
 			if (task.executionTransport === "hosted" && !hostedDelivery) continue;
 			const probe: ReturnType<typeof probeLiveChildSession> = hostedDelivery ? {
@@ -3493,6 +3493,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			} : probeLiveChildSession(task.sessionId!, {
 				parentSessionId: currentParentId, runId: task.runId, dispatchedAt: task.dispatchedAt,
 			});
+			if (task.status === "uncertain" && !probe.terminalExitProof && !(probe.completed && probe.failed)) continue;
 			// A task the notification loop above already authenticated as "reported" is a finished
 			// attempt even when this direct probe cannot re-authenticate it. Without this the task
 			// (or a finished reviewer) would sit in "reported" forever and never be reviewed/settled.
@@ -3623,7 +3624,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							observedExecutions: probe.observedExecutions,
 							fullReportPath,
 						});
-						if (extracted.commands.length || extracted.artifacts.length || extracted.fullReportPath) {
+						if (extracted.commands.length || extracted.executions?.length || extracted.artifacts.length || extracted.fullReportPath) {
 							task.structuredEvidence = mergeStructuredEvidence(task.structuredEvidence, extracted);
 							if (fullReportPath && !(task.evidence ?? []).some(e => typeof e === "string" && e.includes(fullReportPath!))) {
 								// R1(rework-H1) fix: the durable artifact pointer must NEVER be dropped by the
@@ -4637,7 +4638,9 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		daemonTimer = setInterval(async () => {
 			if (!state.enabled || isSubagentSession || isPumpActive || agentToolUnavailable) return;
 			// Scope-blocked writers must reach the pump's auto-worktree preflight too.
-			if (schedulableBatch().length === 0 && !(cfg.autoWorktreeOnConflict && board().tasks.some(task =>
+			if (schedulableBatch().length === 0
+				&& !needsLifecycleReconciliation(board())
+				&& !(cfg.autoWorktreeOnConflict && board().tasks.some(task =>
 				!task.manualDispatch && (task.status === "ready" || task.status === "queued")
 				&& !task.autoWorktreeFailedAt && !task.worktreePath && task.writePaths.length > 0))) return;
 			try {
@@ -6134,25 +6137,54 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				// never crosses an await, so a committed candidate can never overwrite newer live state.
 				const steerIo = new Map<string, string>();
 				const stopIo = new Map<string, { stopped: boolean; detail: string }>();
-				if (params.action === "steer" && Array.isArray(params.steers)) {
+				const attempts = new Map<string, string>();
+				const attemptIdentity = (task: WorkTask) => JSON.stringify([task.sessionId, task.runId, task.dispatchedAt, terminalWork(task.status)]);
+				const sameAttempt = (task: WorkTask) => attempts.get(task.id) === attemptIdentity(task);
+				// 外部副作用を起こす前にバッチ全体を検証する。後段の不正な項目によって、
+				// 台帳へ記録されないまま先行の子を停止・送信してしまう状態を防ぐ。
+				if (params.action === "steer") {
+					if (!Array.isArray(params.steers) || !params.steers.length) throw new Error("steer requires a nonempty steers array of { id, message }");
 					for (const raw of params.steers as Array<Record<string, unknown>>) {
 						if (!isObject(raw) || typeof raw.message !== "string" || !raw.message.trim()) throw new Error("steer entries require a non-empty message.");
 						const task = board().tasks.find(t => t.id === raw.id);
 						const check = validateSteerTarget(task, parentSessionId);
 						if (!check.ok) throw new Error(`steer ${String(raw.id)}: ${check.reason}`);
+						attempts.set(task!.id, attemptIdentity(task!));
+					}
+				}
+				if (params.action === "cancel") {
+					if (!Array.isArray(params.updates) || !params.updates.length) throw new Error("cancel requires a nonempty updates array of { id, reason, evidence } (evidence must reference explicit user authority).");
+					for (const raw of params.updates as Array<Record<string, unknown>>) {
+						if (!isObject(raw)) throw new Error("Invalid cancel entry.");
+						const reason = typeof raw.reason === "string" ? raw.reason.trim() : "";
+						const evidence = Array.isArray(raw.evidence) ? raw.evidence.filter(e => typeof e === "string" && e.trim()) : [];
+						if (!reason) throw new Error(`cancel ${String(raw.id)}: reason is required.`);
+						if (!evidence.length) throw new Error(`cancel ${String(raw.id)}: evidence referencing explicit user authority is required.`);
+						const task = board().tasks.find(t => t.id === raw.id);
+						if (!task) throw new Error(`cancel: unknown task id ${String(raw.id)}.`);
+						attempts.set(task.id, attemptIdentity(task));
+					}
+				}
+				if (params.action === "steer" && Array.isArray(params.steers)) {
+					for (const raw of params.steers as Array<Record<string, unknown>>) {
+						if (!isObject(raw) || typeof raw.message !== "string" || !raw.message.trim()) throw new Error("steer entries require a non-empty message.");
+						const task = board().tasks.find(t => t.id === raw.id);
+						const check = validateSteerTarget(task, parentSessionId);
+						if (!check.ok || !sameAttempt(task!)) continue;
 						const sid = task!.sessionId!;
 						let delivery = "";
 						if (task!.executionTransport === "hosted") {
-							const executeFn = typeof (ctx as any)?.executeTool === "function" ? (ctx as any).executeTool.bind(ctx) : toolLauncher;
-							if (executeFn) {
-								try {
-									await executeFn("send_session_message", { sessionId: sid, message: `[PARENT STEER for ${task!.id}] ${raw.message.trim()}` }, { signal: new AbortController().signal });
-									delivery = "delivered-via-host";
-								} catch (steerErr) {
-									delivery = `host delivery failed: ${steerErr instanceof Error ? steerErr.message : String(steerErr)}`;
+							try {
+								const hostResult: any = await hostedOptions(ctx).executeTool("send_session_message", { sessionId: sid, message: `[PARENT STEER for ${task!.id}] ${raw.message.trim()}` });
+								const nestedError = hostResult?.result?.isError === true;
+								if (hostResult?.isError === true || nestedError) {
+									const hostText = (hostResult?.content ?? hostResult?.result?.content ?? [])
+										.filter((part: any) => part?.type === "text").map((part: any) => part.text ?? "").join(" ");
+									throw new Error(hostText || "host rejected send_session_message");
 								}
-							} else {
-								delivery = "no host executeTool; steer recorded but not delivered";
+								delivery = "delivered-via-host";
+							} catch (steerErr) {
+								delivery = `host delivery failed: ${steerErr instanceof Error ? steerErr.message : String(steerErr)}`;
 							}
 						} else {
 							delivery = isSubagentActive(sid)
@@ -6166,20 +6198,22 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					const provParent = parentSessionId || ctx?.sessionManager?.getSessionId?.() || "";
 					for (const raw of params.updates as Array<Record<string, unknown>>) {
 						const task = board().tasks.find(t => t.id === raw.id);
-						if (!task) continue;
+						if (!task || !sameAttempt(task)) continue;
 						const sessionId = task.sessionId;
+						const { runId, dispatchedAt } = task;
 						let childLive = false;
 						if (sessionId) {
 							if (task.executionTransport === "hosted") {
-								const snap = hasHostedTerminalSnapshotOnDisk(sessionId, { ...hostedOptions(ctx), reportNotBefore: task.dispatchedAt, runId: task.runId });
+								const snap = hasHostedTerminalSnapshotOnDisk(sessionId, { ...hostedOptions(ctx), reportNotBefore: dispatchedAt, runId, requireTerminalProof: true });
 								if (!snap) childLive = true;
 							} else if (isSubagentActive(sessionId)) childLive = true;
 						}
 						if (terminalWork(task.status)) continue;
 						const provenanceOk = !sessionId || !(task.sessionId || task.runId || task.dispatchedAt) || verifyHostedChildProvenance(sessionId, provParent).ok;
 						if (!provenanceOk) continue;
-						if (decideCancelAction(task, childLive).action !== "stop_required") continue;
-						const sid = decideCancelAction(task, childLive).sessionId;
+						const decision = decideCancelAction(task, childLive);
+						if (decision.action !== "stop_required") continue;
+						const sid = decision.sessionId;
 						let stopped = false;
 						let stopDetail = "";
 						if (task.executionTransport === "hosted") {
@@ -6189,7 +6223,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 									await executeFn("manage_subsession", { sessionId: sid, action: "stop" }, { signal: new AbortController().signal });
 									let snap = false;
 									for (let pollAttempt = 0; pollAttempt < 8 && !snap; pollAttempt++) {
-										snap = hasHostedTerminalSnapshotOnDisk(sid, { ...hostedOptions(ctx), reportNotBefore: task.dispatchedAt, runId: task.runId });
+										snap = hasHostedTerminalSnapshotOnDisk(sid, { ...hostedOptions(ctx), reportNotBefore: dispatchedAt, runId, requireTerminalProof: true });
 										if (!snap && pollAttempt < 7) await new Promise(r => setTimeout(r, 500));
 									}
 									stopped = snap;
@@ -6281,7 +6315,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						if (!reason) throw new Error(`cancel ${String(entry.id)}: reason is required.`);
 						if (!evidence.length) throw new Error(`cancel ${String(entry.id)}: evidence referencing explicit user authority is required.`);
 						const task = candidate.tasks.find(t => t.id === entry.id);
-						if (!task) throw new Error(`cancel: unknown task id ${String(entry.id)}.`);
+						if (!task || !sameAttempt(task)) {
+							cancelResults.push(`${String(entry.id)}: cancellation not applied because the attempt changed or ended`);
+							continue;
+						}
 						const boardTask = board().tasks.find(t => t.id === task.id);
 						// Determine child liveness: native children via the in-process registry; hosted children via
 						// best available signal. When liveness cannot be determined we treat the child as LIVE and
@@ -6301,7 +6338,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						if (sessionId) {
 							const ledgerStatus = (boardTask?.status ?? task.status) as never;
 							if (boardTask?.executionTransport === "hosted") {
-								const snap = hasHostedTerminalSnapshotOnDisk(sessionId, { ...hostedOptions(ctx), reportNotBefore: boardTask?.dispatchedAt, runId: boardTask?.runId });
+								const snap = hasHostedTerminalSnapshotOnDisk(sessionId, { ...hostedOptions(ctx), reportNotBefore: boardTask?.dispatchedAt, runId: boardTask?.runId, requireTerminalProof: true });
 								if (snap) childLive = false;
 								else if (liveWork(ledgerStatus)) { childLive = true; livenessUnknown = true; }
 								else if (["reported", "reviewing", "failed"].includes(ledgerStatus as string)) childLive = false;
@@ -6361,7 +6398,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 								// Fail closed: NEVER claim cancelled, NEVER release the lease. Mark blocked with
 								// explicit retry/reconcile instructions.
 								task.status = "blocked";
-								task.reason = `Cancel requested but child stop is UNCONFIRMED (${stopDetail}).${livenessUnknown ? " Child liveness is UNKNOWN (process-local registry cannot prove absence across host processes)." : ""} Leases retained. Retry: (1) team_tasks action "cancel" again after reconciling, (2) get_subagent_result for ${sid}, or (3) verify the child stopped and team_tasks update with childStopped:true + status "blocked".`;
+								task.reason = `Cancel requested but child stop is UNCONFIRMED (${stopDetail}).${livenessUnknown ? " Child liveness is UNKNOWN (process-local registry cannot prove absence across host processes)." : ""} Leases retained. Retry: (1) team_tasks action "cancel" again after reconciling, (2) get_subagent_result for ${decision.sessionId}, or (3) verify the child stopped and team_tasks update with childStopped:true + status "blocked".`;
 								task.evidence = [...(task.evidence ?? []), ...evidence, `[CANCEL UNCONFIRMED] ${new Date().toISOString()} ${stopDetail}; original reason: ${reason}`];
 								cancelResults.push(`${task.id}: NOT cancelled — stop unconfirmed, marked blocked (${stopDetail})`);
 							}
@@ -6414,7 +6451,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							reason: typeof raw.reason === "string" ? raw.reason : "",
 							evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(e => typeof e === "string") : [],
 							by: "parent",
-						});
+						}, ctx.cwd);
 						// A reopened attempt must release any finished lease so the fresh child may write.
 						if (raw.retryAsRework === true) releaseFinishedAttempt(candidate.tasks.find(t => t.id === raw.id));
 					}
@@ -6428,7 +6465,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						// here we only re-validate against the candidate and record the outcome in evidence.
 						const task = candidate.tasks.find(t => t.id === raw.id);
 						const check = validateSteerTarget(task, parentSessionId);
-						if (!check.ok) throw new Error(`steer ${String(raw.id)}: ${check.reason}`);
+						if (!check.ok || !sameAttempt(task!)) {
+							steerResults.push(`${String(raw.id)}: delivery not attached because the attempt changed or ended`);
+							continue;
+						}
 						const delivery = steerIo.get(String(raw.id)) ?? "not-delivered";
 						task!.evidence = [...(task!.evidence ?? []), `[STEER] ${new Date().toISOString()} ${delivery}: ${raw.message.trim().slice(0, 500)}`];
 						candidate.revision++;

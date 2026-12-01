@@ -48,7 +48,7 @@ assert.equal(extractAssertionCommand("npm test exits with code 0"), "npm test");
 assert.equal(extractAssertionCommand("npm test exit: 0"), "npm test");
 assert.equal(extractAssertionCommand("exit code 0"), undefined, "bare assertion names no command");
 assert.equal(extractAssertionCommand("tests pass with exit 0"), undefined, "prose assertions name no command");
-assert.equal(extractAssertionCommand("cd /repo && npm test exits with code 0"), "npm test", "cd prefix carries no identity");
+assert.equal(extractAssertionCommand("cd /repo && npm test exits with code 0"), "cd /repo && npm test", "cd prefix and operator are part of command identity");
 assert.equal(extractAssertionCommand("run npm test exits with code 0"), "npm test", "imperative filler stripped");
 assert.equal(extractAssertionCommand("verify npm test exits with code 0"), "npm test");
 assert.equal(extractAssertionCommand("FOO=bar npm test exits with code 0"), "FOO=bar npm test", "inline env prefix is part of the single segment — strict identity");
@@ -60,12 +60,18 @@ console.log("  ✓ extractor pins command identity and rejects bare/prose assert
 
 // ─── 2. executionMatchesCriterionCommand — strict whole-line matching ───────
 assert.equal(executionMatchesCriterionCommand("npm test", "npm test"), true);
-assert.equal(executionMatchesCriterionCommand("npm test", "cd /repo && npm test"), true, "env/cd prefix stripped on the execution side");
+assert.equal(executionMatchesCriterionCommand("npm test", "cd /repo && npm test"), false, "cd changes the execution context and must not be stripped");
+assert.equal(executionMatchesCriterionCommand("cd /repo && npm test", "cd /repo && npm test"), true, "the full command identity can be required explicitly");
+assert.equal(executionMatchesCriterionCommand("false && true", "false; true"), false, "shell operators change outcome semantics");
 assert.equal(executionMatchesCriterionCommand("npm test", "npm test --reporter=verbose"), false, "longer command is not a match");
 assert.equal(executionMatchesCriterionCommand("npm test", "git status && npm test"), false, "composite with extra steps is not the criterion command");
 assert.equal(executionMatchesCriterionCommand("npm test --run", "npm test"), false, "shorter execution never satisfies");
-assert.equal(executionMatchesCriterionCommand("npm  test", "npm test"), true, "whitespace-normalized");
-console.log("  ✓ execution matching is strict whole-line, prefix-stripped");
+assert.equal(executionMatchesCriterionCommand(" npm test ", "npm test"), true);
+assert.equal(executionMatchesCriterionCommand("printf 'a  b'", "printf 'a b'"), false);
+assert.equal(executionMatchesCriterionCommand("true\nfalse", "true false"), false);
+assert.equal(extractAssertionCommand('cmd:printf "a  b" exit code 0'), 'printf "a  b"');
+assert.equal(extractAssertionCommand("`npm test` exits with code 0 and all hardware scenarios pass"), undefined);
+console.log("  ✓ execution matching preserves shell syntax and quoted arguments");
 
 // ─── 3. verifyExitAssertion — outcome binding semantics ─────────────────────
 const ex = (command: string, exitCode: number) => ({ command, exitCode, at: new Date().toISOString() });
@@ -100,7 +106,7 @@ const ex = (command: string, exitCode: number) => ({ command, exitCode, at: new 
 
 	// 4b. Correct binding: npm test observed exiting 0 settles.
 	const fresh = boardWith(["npm test (exit code 0)"]);
-	const ok = setupAttempt(fresh.board, fresh.t, cwd, { executions: [ex("cd /repo && npm test", 0)] });
+	const ok = setupAttempt(fresh.board, fresh.t, cwd, { executions: [ex("npm test", 0)] });
 	assert.equal(ok, true, "the criterion's own command exiting 0 settles");
 	assert.equal(fresh.t.status, "done");
 	assert.ok((fresh.t.acceptanceAudit ?? [])[0].startsWith("PASS"), "audit records the pass verdict");

@@ -39,6 +39,12 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
+### v1.3.2 — 子セッション操作と受入判定の修正
+
+- 修正指示と停止の前にバッチ全体を検証し、応答は同じ実行試行の台帳に記録する。ホストへの修正指示には認可トークンを使い、失敗応答を記録する。
+- 終了した子を親の待機中も照合する。状態が不明な子の終了を確定するには、当該試行の終了証拠を使う。
+- 受入条件の終了コードは、シェル演算子、ディレクトリ指定、引用符を含む実行行全体と照合する。報告に引用されていない実行証拠も保存し、受入条件の変更時には監査を再計算する。機械監査が失敗している場合、独立レビューの PASS は INCOMPLETE として記録する。
+
 ### v1.3.0：人话汇报、反问硬拦截、轻侦察配额与自动裂变并行门禁
 
 - **Phase A 人话汇报与反问硬拦截（根治「W-112 天书」与无背景反问）**：新增 `humanTaskLabel` / `humanTaskWithStatus` / `humanizeNextTaskEntry`，将调度器、门禁、`ledgerPrompt`、`describeScopeHold` 与 `Auto-dispatched` 回显统一改为「功能标题 + 涉及文件 + 角色 + 内部号」前置；新增 `humanQuestionGuard` 拦截向用户抛出裸 `W-*`/`Q-*`/`D-*`/`del_*`、无背景（`detail < 30` 字）、选项缺影响说明（每个非 `custom` 选项均须 `detail >= 20` 字）或裸二元标签（是/否/允许/拒绝）的 `ask_user` / `request_human_intervention`；新增 `buildUserDecisionCard` 生成含「需要你决定的事 / 正在并行推进 / 已完成的功能模块 / 进度概览」的中文决策卡，并在 `team_tasks` 与 `yield` 阻塞处自动附带。

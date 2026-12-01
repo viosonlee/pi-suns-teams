@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
 	addRequest, addTasks, autoAcceptTask, computeAcceptanceAudit, acceptanceAuditLines, newLedger, markDispatched, updateTask,
-	extractStructuredEvidence,
+	extractStructuredEvidence, amendTask, createReviewerTask, completeReviewTask, reviewCompletionOrigin,
 } from "../team-ledger.ts";
 import { collectEvidenceRefs } from "../team-review-evidence.ts";
 
@@ -58,7 +58,7 @@ function ingest(t: any, opts: { reportText: string; executions?: Array<{ command
 	const { t } = boardWith(["npm test (exit code 0)"]);
 	const verdicts = ingest(t, {
 		reportText: "Implemented the fix. Ran `npm test` — all green, exit 0.",
-		executions: [ex("cd /repo && npm test", 0)],
+		executions: [ex("npm test", 0)],
 		cwd,
 	});
 	assert.equal(verdicts.length, 1);
@@ -170,6 +170,14 @@ function ingest(t: any, opts: { reportText: string; executions?: Array<{ command
 		/acceptance BLOCKED/,
 		"even the exempt-role parent acceptance cannot certify a stale artifact",
 	);
+	const dispatched = new Date();
+	const oneSecondBefore = new Date(dispatched.getTime() - 1000);
+	utimesSync(join(cwd, "report.md"), oneSecondBefore, oneSecondBefore);
+	const boundary = computeAcceptanceAudit(["artifact:report.md"], {
+		cwd,
+		dispatchedAt: dispatched.toISOString(),
+	});
+	assert.equal(boundary[0].verified, false, "a file from the preceding second is not fresh");
 	console.log("  ✓ artifact freshness binding enforced at manual acceptance for exempt roles");
 }
 
@@ -186,6 +194,53 @@ function ingest(t: any, opts: { reportText: string; executions?: Array<{ command
 	// the gate is audit-based, not policy-based.
 	assert.throws(() => updateTask(board, { id: t.id, status: "done", evidence: ["e"], reason: "r" }), /acceptance BLOCKED/);
 	console.log("  ✓ the gate is audit-based: any worker delivery with FAIL evidence is blocked");
+}
+
+// ─── 10. Reviewer PASS cannot override a contradictory machine audit ─────────
+{
+	const { board, t } = boardWith(["npm test (exit code 0)"], { reviewTier: "llm", reviewerRole: "cp" });
+	t.status = "reported";
+	t.acceptanceAudit = ["FAIL [exit] npm test — last observed execution exited 1"];
+	const reviewTask = createReviewerTask(board, t, "cp");
+	const origin = reviewCompletionOrigin(reviewTask);
+	assert.ok(origin);
+	const outcome = completeReviewTask(board, reviewTask.id, "PASS", ["reviewer says PASS"], origin);
+	assert.equal(t.status, "reported");
+	assert.equal(outcome.reviewTask.status, "blocked");
+	const receipt = board.reviewRecords?.at(-1);
+	assert.equal(receipt?.verdict, "INCOMPLETE");
+	assert.equal(receipt?.originalVerdict, "PASS");
+	assert.ok(receipt?.reasons.some(reason => reason.startsWith("FAIL ")));
+	const settledReason = t.reason;
+	completeReviewTask(board, reviewTask.id, "PASS", ["late report from the closed attempt"], origin);
+	assert.equal(board.reviewRecords?.at(-1)?.verdict, "STALE");
+	assert.equal(t.status, "reported");
+	assert.equal(t.reason, settledReason);
+	console.log("  ✓ reviewer PASS cannot bypass a failed machine audit");
+}
+
+// ─── 11. Amending acceptance rebuilds the audit from the new contract ───────
+{
+	const { board, t } = boardWith(["npm test (exit code 0)"], { reviewTier: "none" });
+	t.status = "reported";
+	t.dispatchedAt = new Date(Date.now() - 60_000).toISOString();
+	t.structuredEvidence = {
+		commands: [], artifacts: [],
+		executions: [ex("npm test", 1), ex("npm run lint", 0)],
+		sourceLength: 0, extractedAt: new Date().toISOString(),
+	};
+	t.acceptanceAudit = ["FAIL [exit] npm test — last observed execution exited 1"];
+	amendTask(board, {
+		id: t.id,
+		acceptance: ["npm run lint (exit code 0)"],
+		reason: "replace obsolete test criterion",
+		evidence: ["operator changed the acceptance contract"],
+		by: "parent",
+	});
+	assert.ok(t.acceptanceAudit?.[0].startsWith("PASS"), "the new criterion is recomputed against the current attempt");
+	updateTask(board, { id: t.id, status: "done", evidence: ["new criterion passed"], reason: "accept repaired contract" });
+	assert.equal(t.status, "done", "the removed criterion cannot continue blocking acceptance");
+	console.log("  ✓ acceptance amendment recomputes the machine audit");
 }
 
 console.log("\nALL v1.3.1 STAGE-2 ENFORCEMENT TESTS PASSED");

@@ -1,13 +1,15 @@
 /** Batch 1 (P0) regression tests: settlement decoupling, reviewer snapshot, cancel/steer, amend/retry, manualDispatch, review policy. */
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import team, { initialState, defaultConfig, newGoal } from '../extensions/team.ts';
+import { hasHostedTerminalSnapshotOnDisk } from '../team-host.ts';
 import {
 	newLedger, addRequest, addTasks, updateTask, isMetadataSettlementTransition, decideCancelAction,
 	validateSteerTarget, amendTask, createReviewerTask, isReviewExempt, decideReviewPolicy, liveWork,
 	preserveManualDispatchOnReadyReturn, recordManualDispatchOrigin, reviewerTaskId, terminalWork,
+	needsLifecycleReconciliation,
 } from '../team-ledger.ts';
 
 let seq = 0, passed = 0;
@@ -19,12 +21,12 @@ function harness(seed?: any[], child = false) {
 	const state = initialState(defaultConfig()); state.enabled = true; state.startedAt = '2026-01-01'; state.goal = newGoal('Original goal', ['Original acceptance']);
 	let entries: any[] = seed ?? [{ type: 'custom', id: 'seed', customType: 'team-state', data: state }]; let branch = entries;
 	if (child) entries.push({ type: 'custom', id: 'child', customType: 'pi-web:subagent', data: { parentSessionId: 'parent' } });
-	const hooks = new Map<string, Function[]>(), tools = new Map<string, any>(), commands = new Map<string, any>(), notes: string[] = [];
+	const hooks = new Map<string, Function[]>(), tools = new Map<string, any>(), commands = new Map<string, any>(), notes: string[] = [], hostCalls: Array<{ name: string; args: Record<string, any> }> = [];
 	const ctx: any = { cwd: root, hasUI: true, isIdle: () => true, sessionManager: { getEntries: () => entries, getBranch: () => branch, getSessionId: () => 'parent', getSessionFile: () => join(root, 'parent.jsonl') }, ui: { notify: () => {}, setStatus() {} }, model: { provider: 'fixture', id: 'unused' }, modelRegistry: { find: () => undefined } };
 	const pi: any = { on: (n: string, f: Function) => hooks.set(n, [...(hooks.get(n) ?? []), f]), registerFlag() {}, getFlag: () => false, registerTool: (t: any) => tools.set(t.name, t), registerCommand: (n: string, c: any) => commands.set(n, c), appendEntry: (t: string, data: any) => { const e = { type: 'custom', id: `e${++seq}`, customType: t, data }; entries.push(e); if (branch !== entries) branch.push(e); }, getThinkingLevel: () => 'high', sendMessage() {}, sendUserMessage: async () => {} };
 	team(pi);
 	return {
-		ctx, tools, notes, entries: () => entries,
+		ctx, tools, notes, hostCalls, entries: () => entries,
 		state: () => [...branch].reverse().find(e => e.customType === 'team-state').data,
 		async emit(name: string, event: any = {}) { let e = event; for (const f of hooks.get(name) ?? []) { const p = await f(e, ctx); if (p) e = { ...e, ...p }; } return e; },
 		async start() { await this.emit('session_start', { reason: 'startup' }); },
@@ -50,6 +52,18 @@ try {
 		assert.equal(isMetadataSettlementTransition('reported', 'ready'), false);
 		assert.equal(isMetadataSettlementTransition('ready', 'reported'), false);
 		assert.equal(isMetadataSettlementTransition(undefined, 'done'), true);
+	});
+	await test('lifecycle reconciliation remains active without a dispatchable batch', async () => {
+		const board = newLedger();
+		const request = addRequest(board, 'observe child', 'test');
+		const [task] = addTasks(board, [spec(request.id, 'W-watch')], root);
+		assert.equal(needsLifecycleReconciliation(board), false);
+		for (const status of ['running', 'uncertain', 'reviewing'] as const) {
+			Object.assign(task, { status, runId: `run-${status}`, sessionId: `session-${status}` });
+			assert.equal(needsLifecycleReconciliation(board), true, `${status} must keep reconciliation alive`);
+		}
+		task.status = 'done';
+		assert.equal(needsLifecycleReconciliation(board), false);
 	});
 
 	await test('1.1 settlement bypass: reported target settles done despite unrelated live strict reader holding its scope', async () => {
@@ -229,6 +243,98 @@ try {
 		assert.equal(steer.isError, undefined, JSON.stringify(steer.content?.[0]?.text ?? '').slice(0, 200));
 		const ev = h.state().ledger.tasks[0].evidence;
 		assert.ok(ev.some((e: string) => e.includes('[STEER]') && e.includes('focus on error handling')), 'steer audit evidence recorded');
+	});
+
+	await test('1.2 hosted steer uses the guarded call path and batches validate before side effects', async () => {
+		const hostedState = initialState(defaultConfig());
+		hostedState.enabled = true;
+		hostedState.startedAt = '2026-01-01';
+		hostedState.goal = newGoal('Hosted IO', ['delivered']);
+		hostedState.ledger = newLedger();
+		const q = addRequest(hostedState.ledger, 'hosted lifecycle', 'test');
+		const tasks = addTasks(hostedState.ledger, [
+			spec(q.id, 'W-a', { executionTransport: 'hosted' }),
+			spec(q.id, 'W-b', { executionTransport: 'hosted' }),
+		], root);
+		for (const [index, task] of tasks.entries()) {
+			const childSessionId = `00000000-0000-4000-8000-00000000000${index}`;
+			Object.assign(task, {
+				status: 'running',
+				sessionId: childSessionId,
+				runId: `run-${index}`,
+				dispatchedAt: new Date().toISOString(),
+				executionTransport: 'hosted',
+			});
+			const sessions = join(root, 'sessions', '--fixture-host--');
+			mkdirSync(sessions, { recursive: true });
+			const records = [
+				{ type: 'session', id: childSessionId, version: 3, cwd: root, timestamp: task.dispatchedAt },
+				{ type: 'custom', id: 'spawn', parentId: null, timestamp: task.dispatchedAt, customType: 'pi-web.subsession.spawned',
+					data: { spawnedBySessionId: 'parent', spawnedSessionId: childSessionId } },
+			];
+			writeFileSync(join(sessions, `2026-01-01T00-00-00-000Z_${childSessionId}.jsonl`), records.map(row => JSON.stringify(row)).join('\n') + '\n');
+		}
+		const h = harness([{ type: 'custom', id: 'hosted-io', customType: 'team-state', data: hostedState }]);
+		const foreignSnapshot = { agentDir: root, parentSessionId: 'another-parent' };
+		assert.equal(hasHostedTerminalSnapshotOnDisk(tasks[0].sessionId!, foreignSnapshot), true);
+		assert.equal(hasHostedTerminalSnapshotOnDisk(tasks[0].sessionId!, { ...foreignSnapshot, requireTerminalProof: true }), false);
+		h.ctx.executeTool = async (name: string, args: Record<string, any>) => {
+			h.hostCalls.push({ name, args: structuredClone(args) });
+			const checked = await h.emit('tool_call', { toolName: name, toolCallId: `host-${++seq}`, input: args });
+			if (checked.block) return { isError: true, content: [{ type: 'text', text: checked.reason }] };
+			if (name === 'send_session_message') return { isError: true, content: [{ type: 'text', text: 'target cannot accept messages' }] };
+			return { content: [{ type: 'text', text: 'ok' }] };
+		};
+		await h.start();
+		assert.equal(h.state().ledger.tasks.find((task: any) => task.id === 'W-a').executionTransport, 'hosted');
+
+		const sent = await h.ledger({ action: 'steer', steers: [{ id: 'W-a', message: 'narrow the search' }] });
+		assert.equal(sent.isError, undefined, JSON.stringify(sent.content?.[0]?.text ?? '').slice(0, 240));
+		assert.equal(typeof h.hostCalls[0].args.__piTeamsHostCall, 'string', 'host send carries the one-use guard token');
+		const steerEvidence = h.state().ledger.tasks.find((task: any) => task.id === 'W-a').evidence;
+		assert.ok(steerEvidence.some((line: string) => line.includes('[STEER]') && line.includes('host delivery failed') && line.includes('target cannot accept messages')));
+
+		const sendsBefore = h.hostCalls.filter(call => call.name === 'send_session_message').length;
+		const invalidSteer = await h.ledger({ action: 'steer', steers: [
+			{ id: 'W-a', message: 'must not send' },
+			{ id: 'W-b', message: '' },
+		] });
+		assert.equal(invalidSteer.isError, true);
+		assert.equal(h.hostCalls.filter(call => call.name === 'send_session_message').length, sendsBefore, 'invalid later steer cannot send the earlier valid entry');
+
+		const invalidCancel = await h.ledger({ action: 'cancel', updates: [
+			{ id: 'W-a', reason: 'must not stop', evidence: ['user authority'] },
+			{ id: 'W-b', reason: 'missing authority', evidence: [] },
+		] });
+		assert.equal(invalidCancel.isError, true);
+		assert.equal(h.hostCalls.filter(call => call.name === 'manage_subsession').length, 0, 'invalid later cancel cannot stop the earlier valid entry');
+		assert.equal(h.state().ledger.tasks.find((task: any) => task.id === 'W-a').status, 'running');
+
+		h.ctx.executeTool = async () => {
+			const blocked = await h.ledger({ action: 'update', autoDispatch: false, updates: [
+				{ id: 'W-a', status: 'blocked', childStopped: true, reason: 'old child stopped', evidence: ['fixture'] },
+			] });
+			assert.equal(blocked.isError, undefined);
+			const reopened = await h.ledger({ action: 'amend', amendments: [
+				{ id: 'W-a', retryAsRework: true, reason: 'reopen task', evidence: ['fixture'] },
+			] });
+			assert.equal(reopened.isError, undefined);
+			return { content: [{ type: 'text', text: 'delivered' }] };
+		};
+		const late = await h.ledger({ action: 'steer', steers: [{ id: 'W-a', message: 'old attempt only' }] });
+		assert.match(late.content[0].text, /delivery not attached/);
+		assert.ok(!h.state().ledger.tasks.find((task: any) => task.id === 'W-a').evidence.some((line: string) => line.includes('old attempt only')));
+
+		h.ctx.executeTool = async (name: string, args: Record<string, unknown>) => {
+			h.hostCalls.push({ name, args });
+			throw new Error('fixture stop not confirmed');
+		};
+		const requested = await h.ledger({ action: 'cancel', updates: [
+			{ id: 'W-b', reason: 'cancel the fixture child', evidence: ['user authority'] },
+		] });
+		assert.equal(requested.isError, undefined);
+		assert.equal(h.hostCalls.filter(call => call.name === 'manage_subsession').length, 1);
+		assert.equal(h.state().ledger.tasks.find((task: any) => task.id === 'W-b').status, 'blocked');
 	});
 
 	await test('1.3 amend scope conflict validation via tool: write-write conflicts with live task refused', async () => {
