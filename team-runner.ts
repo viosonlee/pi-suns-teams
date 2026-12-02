@@ -115,6 +115,20 @@ export interface AgentCallParams {
 	scope?: { id: string; writePaths: string[]; isReadOnly?: boolean };
 }
 
+/** タスクの識別子を残し、役割説明から独立した短い会話名を作る。 */
+export function subagentSessionName(params: AgentCallParams): string | undefined {
+	const prompt = params.prompt ?? "";
+	const taskId = parseTeamTaskIdFromPrompt(prompt);
+	if (!taskId) return undefined;
+	const clean = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+	const title = clean(/^Goal:[ \t]*(.+)$/m.exec(prompt)?.[1] ?? params.description ?? taskId);
+	const role = clean(params.subagent_type ?? "bridges").toLowerCase();
+	const suffix = `${role} · ${taskId}`;
+	const titleLimit = Math.max(0, 60 - suffix.length - 3);
+	const shortTitle = title.slice(0, titleLimit).trim();
+	return [shortTitle, role, taskId].filter(Boolean).join(" · ").slice(0, 60);
+}
+
 export interface ActiveChild {
 	sessionId: string;
 	role: string;
@@ -382,11 +396,13 @@ function createChildSessionFile(
 	};
 
 	const entries: Array<Record<string, unknown>> = [header, meta, statusEntry];
+	const name = subagentSessionName({ subagent_type: role, prompt, description });
+	if (name) entries.push({ type: "session_info", id: newEntryId(), parentId: statusEntry.id, timestamp: now, name });
 	if (parentSessionId && parentSessionFile) {
 		entries.push({
 			type: "custom",
 			id: newEntryId(),
-			parentId: statusEntry.id,
+			parentId: entries.at(-1)!.id,
 			timestamp: now,
 			customType: PI_WEB_CHILD_LINK_TYPE,
 			data: { version: 1, spawnedBySessionId: parentSessionId, spawnedSessionId: childSessionId },

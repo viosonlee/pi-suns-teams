@@ -1209,6 +1209,11 @@ export function observeTask(board: WorkLedger, runId: string | undefined, sessio
 export function updateTask(board: WorkLedger, raw: Record<string, unknown>): void {
 	const task = board.tasks.find(t => t.id === raw.id);
 	if (!task) throw new Error(`Unknown task id: ${String(raw.id)}. Call team_tasks action="list" to check valid task IDs.`);
+	if (task.status === "done" && raw.status === "done") {
+		strings(raw.evidence, "evidence", true);
+		text(raw.reason, "reason");
+		return;
+	}
 	if (terminalWork(task.status)) throw new Error(`Archived tasks are immutable (${task.id} is already status=${task.status}); add a new task for follow-up work.`);
 	const status = text(raw.status, "status") as WorkStatus;
 	if (!["ready", "queued", "done", "blocked", "cancelled", "superseded", "reviewing", "failed"].includes(status)) throw new Error(`${task.id}: update status must be ready/queued/done/blocked/cancelled/superseded/reviewing/failed (received: ${String(raw.status)}).`);
@@ -1545,7 +1550,11 @@ export function classifyUserInput(text: string): "work" | "feedback" {
 	// Any concrete action signal — imperative verbs, file/code references, or technical nouns — means work.
 	const actionSignals = /\b(implement|fix|build|add|remove|refactor|update|create|delete|write|test|deploy|merge|review|debug|investigate|change|run|install|configure|migrate|rename|optimi[sz]e|document|commit|push|revert|upgrade|downgrade|patch|inspect|analyze|check the|verify|reproduce|examine|modify|implement)\b/i;
 	const codeRefs = /[\w\-./]+\.(ts|tsx|js|jsx|py|rs|go|java|c|cpp|h|md|json|yaml|yml|sh|sql|css|html)\b|\bsrc\/|\/home\/|`[^`]+`|\berror\b|\bbug\b|\bfail/i;
-	if (actionSignals.test(t) || codeRefs.test(text)) return "work";
+	const chineseActionSignals = /修复|修改|更改|新增|添加|删除|移除|重构|部署|合并|提交|推送|取消|停止|释放|重启|执行|实现|检查|排查|验证|分析|优化/;
+	if (actionSignals.test(t) || chineseActionSignals.test(text) || codeRefs.test(text)) return "work";
+	const chineseStatus = text.replace(/[\s，。！？、,.!?]/g, "");
+	const chineseStatusQuery = /^(?:请)?(?:进度汇报|汇报(?:一下)?(?:当前|目前|现在)?(?:的)?(?:工作|任务|实机|子代理)?进度|(?:当前|目前|现在)?(?:工作|任务|实机|子代理)?(?:进度|状态)(?:如何|怎么样|怎样|到哪(?:里|一步)了|还差(?:多少|好多)(?:吧|呢|吗)?|有更新吗)?|(?:全)?都是依赖实机(?:对吗)?(?:不依赖实机的有没有)?|不依赖实机的有没有)$/;
+	if (chineseStatusQuery.test(chineseStatus)) return "feedback";
 	// Pure feedback shapes: gratitude, acknowledgment, small-talk status checks with no action content.
 	// rework-H3 fix: steering/approval tokens (continue, go ahead, proceed, carry on, keep going,
 	// sure, yes) are REMOVED from feedback shapes — in the pi-teams protocol they are the canonical
@@ -3455,6 +3464,7 @@ export function canAmendTask(task: Pick<WorkTask, "status">): { ok: true } | { o
  */
 export interface AmendInput {
 	id: string;
+	requestIds?: string[];
 	brief?: string;
 	acceptance?: string[];
 	readPaths?: string[];
@@ -3476,6 +3486,11 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 	if (!guard.ok) throw new Error(`${task.id}: ${guard.reason}`);
 	if (!input.reason?.trim()) throw new Error(`${task.id}: amend requires a non-empty reason (audit trail).`);
 	if (!Array.isArray(input.evidence) || !input.evidence.length) throw new Error(`${task.id}: amend requires evidence entries (authority reference).`);
+	const requestIds = input.requestIds === undefined ? undefined : strings(input.requestIds, "requestIds", true);
+	if (requestIds) {
+		const invalid = requestIds.filter(id => !board.requests.some(request => request.id === id && request.status === "open"));
+		if (invalid.length) throw new Error(`${task.id}: requestIds must reference open requests (${invalid.join(", ")}).`);
+	}
 	// Batch 3 §1c: amendments can introduce destructive operations post-registration — validate the
 	// PROSPECTIVE merged state before any mutation, with the same evidence gate as addTasks.
 	const destructiveProblem = destructiveOpEvidenceProblem({
@@ -3499,6 +3514,7 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 	// Batch 1 review L5: snapshot prior values of every mutable field BEFORE mutation so the
 	// briefHistory entry supports forensic reconstruction of what the amendment replaced.
 	const priorValues: Record<string, unknown> = {};
+	if (requestIds) priorValues.requestIds = [...task.requestIds];
 	if (input.brief !== undefined) priorValues.brief = task.brief;
 	if (input.title !== undefined) priorValues.title = task.title;
 	if (input.acceptance !== undefined) priorValues.acceptance = [...task.acceptance];
@@ -3536,6 +3552,10 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 		if (typeof input.brief !== "string") throw new Error(`${task.id}: brief must be a string.`);
 		task.brief = input.brief;
 		changed.push("brief");
+	}
+	if (requestIds) {
+		task.requestIds = requestIds;
+		changed.push("requestIds");
 	}
 	if (input.title !== undefined) {
 		if (typeof input.title !== "string" || !input.title.trim()) throw new Error(`${task.id}: title must be a non-empty string.`);

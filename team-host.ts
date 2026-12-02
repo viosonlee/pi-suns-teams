@@ -27,7 +27,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	getDefaultAgentDir, readAgentProfile, parseTeamTaskIdFromPrompt,
+	getDefaultAgentDir, readAgentProfile, parseTeamTaskIdFromPrompt, subagentSessionName,
 	type AgentCallParams, type ChildCompletion, type NativeRunnerOptions,
 } from "./team-runner.ts";
 import {
@@ -307,7 +307,9 @@ export async function launchHostedSubagent(params: AgentCallParams, options: Hos
 		const profile = readAgentProfile(role, options.agentDir || getDefaultAgentDir());
 		if (!profile) throw new Error(`Missing agent profile for hosted role ${role}`);
 		const brief = typeof params.prompt === "string" ? params.prompt : "";
-		const prompt = `PI_TEAMS_HOST_ROLE: ${role}\n\n${profile.systemPrompt}\n\n${brief || "Continue your previous task from the current conversation and workspace state."}`;
+		const name = subagentSessionName({ ...params, subagent_type: role });
+		const nameHeader = name ? `PI_TEAMS_SESSION_NAME: ${name}\n` : "";
+		const prompt = `PI_TEAMS_HOST_ROLE: ${role}\n${nameHeader}\n${profile.systemPrompt}\n\n${brief || "Continue your previous task from the current conversation and workspace state."}`;
 		const attempt: HostedAttempt = { role, taskId: parseTeamTaskIdFromPrompt(brief), runId: optional(params.run_id), notBefore: Date.now() };
 		if (id) {
 			const baseline = await check(id, options);

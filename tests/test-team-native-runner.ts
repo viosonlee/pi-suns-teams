@@ -255,6 +255,10 @@ try {
 		const lines = fs.readFileSync(spawned[0].sessionFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 		assert.equal(lines[0].parentSession, parentFile);
 		assert.ok(lines.some((e) => e.customType === "pi-web.subsession.spawned" && e.data.spawnedSessionId === res.sessionId));
+		const nameEntry = lines.find(e => e.type === "session_info");
+		assert.ok(nameEntry.name.includes("bridges · W-link"));
+		const childLink = lines.find(e => e.customType === "pi-web.subsession.spawned");
+		assert.equal(childLink.parentId, nameEntry.id, "the child link follows the name on the active branch");
 	});
 
 	console.log(`\nNative runner tests passed: ${passed}`);

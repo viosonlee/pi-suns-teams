@@ -96,7 +96,7 @@ const TEAM_EXTENSION_PATH = (() => {
 })();
 
 export const DEFAULT_TARGET_CONCURRENCY = 20;
-export const PI_TEAMS_VERSION = "1.3.2";
+export const PI_TEAMS_VERSION = "1.3.3";
 export const PI_TEAMS_REPO_DEFAULT = "viosonlee/pi-suns-teams";
 
 /** Numeric dotted-version comparison (pre-release suffixes ignored). Returns >0 when a > b. */
@@ -2883,7 +2883,14 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			break;
 		}
 	}
-	pi.on("before_agent_start", (event, ctx) => { refreshHostedRole(ctx, event.prompt); });
+	pi.on("before_agent_start", (event, ctx) => {
+		refreshHostedRole(ctx, event.prompt);
+		if (!isSubagentSession || typeof pi.setSessionName !== "function") return;
+		const currentName = ctx.sessionManager.getSessionName?.() || pi.getSessionName?.();
+		if (currentName?.trim()) return;
+		const name = /^PI_TEAMS_SESSION_NAME:[ \t]*([^\r\n]+)$/m.exec(event.prompt)?.[1];
+		if (name) pi.setSessionName(name.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 60));
+	});
 	const recoveredKeys = new Set<string>();
 	const recoveredReceipts = new Map<string, { sessionId: string; messageId: string; hostStatus?: string }>();
 	const pendingRecovered = new Map<string, { report: RecoveredReport; duplicateReceipt: boolean }>();
@@ -5185,6 +5192,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 	function statusText(): string {
 		const lines: string[] = [];
+		lines.push(`pi-teams v${PI_TEAMS_VERSION}`);
 		lines.push(`工作流：${state.enabled ? "已启用" : "未启用"}　模式：${state.mode}${state.draining ? `　🛑 DRAIN（${state.draining.at}${state.draining.reason ? `：${state.draining.reason}` : ""}）— 不再派发新任务，/team resume 恢复` : ""}`);
 		lines.push(`角色：Head Coach=主会话 parent（总控/拆解/DAG/调度/终验）；cp (CP)=独立评审/架构仲裁；booker=核心攻坚；bridges=常规实现/侦察/集成；ayton=全能测试/实机QA；cameron=构建打包/部署/发布文档`);
 		lines.push(`主模型策略：${cfg.mainModelPolicy}（preserve=保持当前模型/思考等级；mode=旧行为按模式切换）`);
@@ -6080,7 +6088,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		description: "Inspect/register/update the persistent additive request/task queue. New tasks append at the tail. move changes pending priority using front/tail/before/after; dependencies/conflicts still apply and live children are never preempted. Done/cancelled/superseded items auto-archive; archive queries their evidence/history. Add tasks with requestIds, role, dependencies, concrete read/write paths and acceptance. Update statuses with actual evidence and reason; reported is not done. For planned items add replacements then supersede the original using replacementIds. Resolve each user request with evidence only after all linked tasks are terminal. Cancellation/supersession requires explicit user authority referenced in evidence. childStopped=true is a main-CP attestation that an interrupted child has actually stopped, permitting blocked only; verify before retry, never infer stop from timeout. Goal requests can only close through team_goal. Mutations are atomic and parent-only.",
 		parameters: {
 			type: "object", properties: {
-				action: { type: "string", enum: ["list", "add", "move", "archive", "update", "resolve", "dispatch", "prune_reviews", "cancel", "steer", "amend"] },
+				action: { type: "string", enum: ["list", "add", "move", "archive", "update", "resolve", "dispatch", "publish", "prune_reviews", "cancel", "steer", "amend"] },
+				taskIds: { type: "array", items: { type: "string" }, description: "For publish: draft task IDs whose prerequisites are now satisfied." },
 				autoDispatch: { type: "boolean", description: "Whether to immediately launch ready independent tasks up to concurrency capacity (default true)." },
 				dryRun: { type: "boolean", description: "For prune_reviews: preview pruned/migrated review tasks without mutating the ledger." },
 				includeFailed: { type: "boolean", description: "For prune_reviews: also cancel historical failed review tasks (default true)." },
@@ -6088,6 +6097,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				cancelLegacy: { type: "boolean", description: "For prune_reviews: cancel legacy non-cp ready/queued review tasks instead of migrating to cp (default false)." },
 				tasks: { type: "array", items: { type: "object", properties: {
 					id: { type: "string" }, title: { type: "string" }, role: { type: "string", enum: [...ROLES, "parent"] },
+					stage: { type: "string", enum: ["draft", "publish"], description: "Use draft to register work awaiting an external prerequisite such as integration or deployment. Draft work starts only after action publish." },
 					requestIds: { type: "array", items: { type: "string" } }, dependsOn: { type: "array", items: { type: "string" } },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
 					acceptance: { type: "array", items: { type: "string" } },
@@ -6105,6 +6115,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				}, required: ["id", "status", "evidence", "reason"] } },
 				amendments: { type: "array", items: { type: "object", properties: {
 					id: { type: "string" }, brief: { type: "string" }, acceptance: { type: "array", items: { type: "string" } },
+					requestIds: { type: "array", items: { type: "string" }, description: "Link this existing task to open requests. This changes bookkeeping only and preserves the execution scope." },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
 					title: { type: "string" }, dependsOn: { type: "array", items: { type: "string" } },
 					retryAsRework: { type: "boolean" }, reason: { type: "string" }, evidence: { type: "array", items: { type: "string" } },
@@ -6440,6 +6451,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						}
 						amendTask(candidate, {
 							id: String(raw.id),
+							requestIds: raw.requestIds as string[] | undefined,
 							brief: raw.brief as string | undefined,
 							acceptance: raw.acceptance as string[] | undefined,
 							readPaths: Array.isArray(raw.readPaths) ? nextRead : undefined,
