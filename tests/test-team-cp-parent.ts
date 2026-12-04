@@ -111,7 +111,8 @@ test("legacy sessions infer a prior model switch only when the flag is absent", 
 test("both modes keep Head-Coach orchestration and Point-God CP sole reviewer", () => {
 	for (const mode of ["economy", "strict"] as const) {
 		const policy = buildPolicy(mode, cfg);
-		assert.match(policy, /Head Coach \(orchestrator parent\)/);
+		// Williams is the parent; CP remains a distinct independent referee.
+		assert.match(policy, /Head Coach Williams \(orchestrator parent\)/);
 		assert.match(policy, /dependency\/write-set DAG.*dispatch.*team_goal/s);
 		assert.equal(/低成本调度层/.test(policy), false, "Economy is a legacy label, not a different authority.");
 		assert.equal(/你是 CP 主导的调度与审核层/.test(policy), false, "Legacy strict-only authority wording must be gone.");

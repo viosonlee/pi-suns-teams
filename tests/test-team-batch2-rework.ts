@@ -84,36 +84,28 @@ test('R4b: uncoveredRequests counts user requests only — goal/feedback never t
 	assert.equal(uncoveredRequests(board).length, 1);
 });
 
-// ── R5 — brake threshold: 2 for automatic lanes, 4 for explicit reviewer lanes ──
-test('R5: hard brake at 2 consecutive rounds for automatic review lanes', () => {
-	const { board, wid } = workerBoard();
-	deliverAndReview(board, wid, 'REWORK');
-	assert.equal(board.tasks.find(t => t.id === wid)!.status, 'ready');
-	deliverAndReview(board, wid, 'REWORK');
+// Phase 1 changes automatic/explicit caps from 2/4 to 1/2; current receipt counts toward the cap.
+test('R5: hard brake at the first default REWORK', () => {
+	const { board, wid } = workerBoard(); deliverAndReview(board, wid, 'REWORK');
 	const worker = board.tasks.find(t => t.id === wid)!;
-	assert.equal(worker.status, 'blocked');
+	assert.equal(worker.status, 'blocked'); assert.equal(worker.retryCount ?? 0, 0);
 	assert.ok(worker.evidence.some(e => e.includes(REWORK_BRAKE_PREFIX)));
 });
 
-test('R5: explicit reviewer lane (reviewerRole) gets the raised threshold of 4', () => {
+test('R5: explicit reviewer lane gets two consecutive rounds, not an unlimited treadmill', () => {
 	const { board, wid } = workerBoard();
-	// rounds 1-2: no brake yet even at the automatic cap
 	deliverAndReview(board, wid, 'REWORK', { reviewerRole: 'cp' });
-	deliverAndReview(board, wid, 'REWORK', { reviewerRole: 'cp' });
-	assert.equal(board.tasks.find(t => t.id === wid)!.status, 'ready', 'explicit lane survives the automatic cap of 2');
-	// rounds 3-4: brake at 4
-	deliverAndReview(board, wid, 'REWORK', { reviewerRole: 'cp' });
+	assert.equal(board.tasks.find(t => t.id === wid)!.status, 'ready', 'one explicit-lane repair survives the default cap');
 	deliverAndReview(board, wid, 'REWORK', { reviewerRole: 'cp' });
 	assert.equal(board.tasks.find(t => t.id === wid)!.status, 'blocked');
 	assert.ok(board.tasks.find(t => t.id === wid)!.evidence.some(e => e.includes('explicit reviewer lane')));
-	assert.equal(CONSECUTIVE_REWORK_BRAKE_EXPLICIT, 4);
-	assert.equal(CONSECUTIVE_REWORK_BRAKE, 2);
+	assert.equal(CONSECUTIVE_REWORK_BRAKE_EXPLICIT, 2); assert.equal(CONSECUTIVE_REWORK_BRAKE, 1);
 });
 
-test('R5b: explicit lane is NOT exempt — the treadmill still terminates', () => {
+test('R5b: explicit llm lane is NOT exempt — the treadmill caps at two', () => {
 	const { board, wid } = workerBoard();
-	for (let i = 0; i < 4; i++) deliverAndReview(board, wid, 'REWORK', { reviewTier: 'llm' });
-	assert.equal(board.tasks.find(t => t.id === wid)!.status, 'blocked', 'even explicit reviewTier:llm caps at 4');
+	for (let i = 0; i < 2; i++) deliverAndReview(board, wid, 'REWORK', { reviewTier: 'llm' });
+	assert.equal(board.tasks.find(t => t.id === wid)!.status, 'blocked', 'explicit llm review caps at two');
 });
 
 // ── M2 — advisory flag is stamped on the receipt itself, durable across slot reuse ──

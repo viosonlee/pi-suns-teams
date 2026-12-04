@@ -75,32 +75,23 @@ test('advisory REWORK does not send the worker back and never counts toward the 
 	assert.equal(consecutiveReworkCount(board, 'W-1'), 0, 'advisory REWORK never counts as a gating round');
 });
 
-test('two consecutive gating REWORK rounds trip the hard brake without parent authorization', () => {
-	const board = setup();
-	const worker = board.tasks[0];
-	// round 1: REWORK sends worker back to ready (progressing findings each round)
-	recordReview(board, review({
-		verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker),
-		defects: ['first defect'],
-	}));
-	assert.equal(worker.status, 'ready');
+test('first gating REWORK brakes; one explicit parent requeue authorizes only one repair round', () => {
+	const board = setup(); const worker = board.tasks[0];
+	recordReview(board, review({ verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker), defects: ['first defect'] }));
+	assert.equal(worker.status, 'blocked', 'Phase 1 automatic cap is now one');
 	assert.equal(consecutiveReworkCount(board, 'W-1'), 1);
-	// simulate redelivery: worker re-dispatches and reports a new delivery version
-	worker.status = 'reported';
-	worker.runId = 'run-2';
-	worker.sessionId = 'sess-2';
-	createReviewerTask(board, worker);
-	const rev2 = board.tasks.find(t => t.id === 'W-rev-1')!;
-	rev2.status = 'running';
-	const out = recordReview(board, review({
-		verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker),
-		attemptId: rev2.reviewAttemptId,
-		defects: ['a completely different second defect — genuine progress'],
-	}));
-	assert.equal(out.workerTask.status, 'blocked', 'second consecutive REWORK hits the hard brake even with progress');
-	assert.equal(out.reviewTask.status, 'blocked');
-	assert.ok(out.workerTask.evidence.some(e => e.includes('[REWORK HARD BRAKE]')));
-	assert.match(out.workerTask.reason ?? '', /explicitly requeue/);
+	assert.ok(worker.evidence.some(e => e.includes('[REWORK HARD BRAKE]')));
+	updateTask(board, { id: worker.id, status: 'ready', evidence: ['Williams inspected the first defect'], reason: 'One targeted repair is authorized' });
+	worker.status = 'reported'; worker.runId = 'run-2'; worker.sessionId = 'sess-2';
+	const rev2 = createReviewerTask(board, worker); rev2.status = 'running';
+	const authorized = recordReview(board, review({ verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker), attemptId: rev2.reviewAttemptId, defects: ['different second defect'] }));
+	assert.equal(authorized.workerTask.status, 'ready', 'the explicit requeue permits one round only');
+	worker.status = 'reported'; worker.runId = 'run-3'; worker.sessionId = 'sess-3';
+	const rev3 = createReviewerTask(board, worker); rev3.status = 'running';
+	const held = recordReview(board, review({ verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker), attemptId: rev3.reviewAttemptId, defects: ['different third defect'] }));
+	assert.equal(held.workerTask.status, 'blocked', 'the consumed authorization cannot permit another round');
+	assert.equal(held.reviewTask.status, 'blocked');
+	assert.match(held.workerTask.reason ?? '', /explicitly requeue/);
 });
 
 test('a PASS between reworks resets the consecutive counter', () => {

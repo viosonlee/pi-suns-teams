@@ -181,7 +181,7 @@ export function reviewHoldSinceMs(task: WorkTask, reviewer?: WorkTask): number {
 export function isActiveReviewHold(board: WorkLedger, task: WorkTask, now = Date.now()): boolean {
 	if (task.status !== "reviewing") return false;
 	const reviewer = canonicalReviewSlots(board, reviewerTaskId(task.id))[0];
-	if (reviewerCannotConclude(reviewer?.status)) return false;
+	if (reviewer?.reviewAdvisory || reviewerCannotConclude(reviewer?.status)) return false;
 	const rev = reviewer!;
 	if (rev.status === "running" || rev.status === "uncertain" || rev.status === "reviewing" || rev.status === "reported") {
 		return true;
@@ -1206,6 +1206,21 @@ export function observeTask(board: WorkLedger, runId: string | undefined, sessio
 	if (JSON.stringify(task) === before) return false;
 	board.revision++; return true;
 }
+/** Persisted blocking obligations survive deterministic fallback and registration-policy changes. */
+function currentBlockingReviews(board: WorkLedger, task: WorkTask): WorkTask[] {
+	const version = deliveryVersionOf(task);
+	return board.tasks.filter(review => isReviewTask(review) && !review.reviewAdvisory && !review.retiredInto
+		&& (review.parentTaskId === task.id || review.id === reviewerTaskId(task.id))
+		&& (!review.reviewedDeliveryVersion || review.reviewedDeliveryVersion === version));
+}
+
+function hasBlockingReviewObligation(board: WorkLedger, task: WorkTask, reviews: readonly WorkTask[]): boolean {
+	const version = deliveryVersionOf(task);
+	return decideReviewPolicy(task.role, task).requireIndependentReview || reviews.length > 0
+		|| reviewRecordsOf(board).some(record => record.workerTaskId === task.id && !record.advisory && !record.discarded
+			&& (record.deliveryVersion === version || record.observedDeliveryVersion === version));
+}
+
 export function updateTask(board: WorkLedger, raw: Record<string, unknown>): void {
 	const task = board.tasks.find(t => t.id === raw.id);
 	if (!task) throw new Error(`Unknown task id: ${String(raw.id)}. Call team_tasks action="list" to check valid task IDs.`);
@@ -1223,6 +1238,20 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 		throw new Error(`${task.id} (status=reviewing): Worker child has already delivered and is awaiting independent review by ${revDesc}. Do NOT call get_subagent_result on the worker or manually mark ${task.id} done. Fix: dispatch/await reviewer ${rev?.id ?? reviewerTaskId(task.id)}; once it finishes with PASS/REWORK, ${task.id} settles automatically.`);
 	}
 	if (liveWork(task.status) && !(raw.childStopped === true && status === "blocked")) throw new Error(`${task.id} (status=${task.status}, sessionId=${task.sessionId ?? "none"}): Child may still be live. Retrieve/reconcile a terminal result via get_subagent_result, or explicitly verify childStopped: true with evidence and set status="blocked" before retrying; do not duplicate writes.`);
+	const blockingReviews = isReviewTask(task) ? [] : currentBlockingReviews(board, task);
+	if (status === "done") {
+		const activeReview = blockingReviews.find(review => liveWork(review.status)
+			|| (!terminalWork(review.status) && review.status !== "reported"
+				&& Boolean(review.runId || review.sessionId || review.dispatchedAt))
+			|| (review.status === "reported" && !review.completedAt
+				&& Boolean(review.runId || review.sessionId || review.dispatchedAt)));
+		if (activeReview) throw new Error(`${task.id}: Cannot accept while current blocking reviewer ${activeReview.id} (status=${activeReview.status}, runId=${activeReview.runId ?? "none"}, sessionId=${activeReview.sessionId ?? "none"}) owns an active or unresolved attempt. Reconcile its terminal receipt first; a reason cannot waive live review ownership.`);
+	}
+	const requiresReviewWaiver = status === "done" && !isReviewTask(task)
+		&& hasBlockingReviewObligation(board, task, blockingReviews) && !hasValidReview(board, task);
+	if (requiresReviewWaiver && (typeof raw.reason !== "string" || !raw.reason.trim())) {
+		throw new Error(`${task.id}: blocking review requires a valid PASS for the current delivery or a nonempty reason explicitly waiving review. The waiver is recorded in evidence; live leases, active review holds and machine FAIL audits cannot be waived.`);
+	}
 	const evidence = strings(raw.evidence, "evidence", true), reason = text(raw.reason, "reason");
 	if (status === "ready" && task.status === "planned") throw new Error(`${task.id} (status=planned): Decompose the planned task with add (role=cp/booker/bridges/ayton/cameron), then supersede ${task.id} using status="superseded" and replacementIds.`);
 	if (status === "done") {
@@ -1254,6 +1283,9 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 		if (!replacementIds.length || badReps.length) {
 			throw new Error(`${task.id}: Supersession requires existing replacement task IDs (invalid/missing: ${badReps.join(", ") || "empty"}). Add replacement tasks first via team_tasks add, then pass their W-ids in replacementIds.`);
 		}
+	}
+	if (requiresReviewWaiver) {
+		evidence.push(`[MANUAL_REVIEW_WAIVER] delivery=${deliveryVersionOf(task)} reason=${reason}`);
 	}
 	const priorStatus = task.status;
 	const priorEvidence = [...(task.evidence ?? [])];
@@ -1566,7 +1598,8 @@ export function classifyUserInput(text: string): "work" | "feedback" {
 	return "work";
 }
 
-export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatch?: WorkTask[], opts?: { compact?: boolean }): string {
+export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatch?: WorkTask[], opts?: { compact?: boolean } & ReworkBrakeOverrides): string {
+	const reworkLimits = getReworkBrakeLimits(opts);
 	// Batch 2 §2.4: feedback notes are visible bookkeeping, never obligations — they do not appear in
 	// the open-request queue, do not count for `unassigned`, and never block completion. The request
 	// list retains them in the ledger itself (team_tasks archive / full requests listing).
@@ -1584,7 +1617,7 @@ export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatc
 		if (t.status !== "reported") return false;
 		if (isReviewTask(t)) return true;
 		const rev = openTasks.find(r => r.id === reviewerTaskId(t.id) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
-		return !(rev && (rev.status === "ready" || rev.status === "running" || rev.status === "queued"));
+		return !(rev && !rev.reviewAdvisory && (rev.status === "ready" || rev.status === "running" || rev.status === "queued"));
 	});
 	const blockers = openTasks.filter(t => t.status === "blocked" || t.status === "uncertain" || t.status === "failed");
 	const actionBanner: string[] = [];
@@ -1657,16 +1690,17 @@ export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatc
 			return lines;
 		})(),
 		`Dispatchable independent batch: ${batch.slice(0, 30).map(t => t.id).join(", ") || "none"}${batch.length > 30 ? ` (+${batch.length - 30} more)` : ""}.`,
-		...(opts?.compact ? ["POLICY COMPACTED FOR THIS INJECTION (unchanged since first injection this session). Invariants that survive compaction: (1) the parent orchestrates ONLY — it never implements product work itself, it decomposes as finely as independently executable and verifiable outputs allow, and fans out independent components in parallel both within and across requests; (2) the Agent tool is the ONLY TEAM_TASK dispatch channel — team_dispatch pumps the scheduler but every child still launches as a background Agent call carrying TEAM_TASK: W-id; (3) queue order is dispatch priority ONLY, not execution order — never finish one request before starting the next; (4) reported != done — acceptance requires verified evidence (or deterministic machine assertions for explicit deterministic tasks); (5) the review policy, the REWORK HARD BRAKE (2 consecutive rounds; 4 for explicitly-requested reviewer lanes), read-mode and worktree rules are unchanged from the already-injected full text. If you lack the full text (e.g. after context compaction), run /team status or a team_tasks list call with a fresh session before assuming fine detail."] : []),
+		...(opts?.compact ? [`POLICY COMPACTED FOR THIS INJECTION. Head Coach Williams alone owns intent, ledger, dispatch, arbitration and team_goal; CP is an independent read-only referee, not a second planner. Group slices by verification loop and write-conflict domain; keep only the current/next wave materialized. Agent is the only TEAM_TASK dispatch channel. Queue priority never bypasses dependencies/conflicts or preempts children. reported != done: verify evidence, never prose. Advisory feedback never gates acceptance. REWORK HARD BRAKE: ${reworkLimits.default} consecutive rounds (${reworkLimits.explicit} on explicit reviewer lanes); one explicit parent requeue authorizes one round only. Keep TASK_CONTRACT.md, leases, fingerprints, observed-command acceptance, read-mode and safe cleanup invariants. Consult the full ledger when details are missing.`] : []),
 		...(opts?.compact ? [] : [
 		"New tasks append at the tail. For user urgency/insert requests use team_tasks move front/before/after/tail with a reason. Queue order controls dispatch priority ONLY: do not execute one user request to completion before starting the next. Advance multiple independent requests concurrently by default. Insertion never preempts live children or pauses unrelated work, and cannot bypass real dependencies/conflicts. Prefer splitting deliverables or safely isolating actual workspaces to eliminate avoidable conflicts; minor coordination alone is not a reason to serialize. Dispatch the whole ready independent batch now via background Agent calls with TEAM_TASK: W-id in each prompt. Then do other ready parent work. On any report return, verify only the relevant evidence, accept/rework it, release successors and refill slots immediately; do not wait for a whole wave. Before dispatching, decompose EACH objective as finely as independently executable and verifiable outputs allow. Do not delegate an entire objective as one opaque job when independent components can advance separately. Use multiple child sessions for independent components, including multiple instances of the same role: plan parallelism both WITHIN each objective and ACROSS different objectives. Declare precise per-file/workspace read-write ownership rather than artificial whole-repository conflicts. Avoid meaningless microtasks or unnecessary serial handoff chains. Planned items require explicit dependencies/read-write scopes and acceptance for each resulting deliverable. Serial work requires a real dependency, shared resource, or a stated reason; never invent parallel work or force a minimum worker count.",
 		]),
 		...(opts?.compact ? [] : [
-		"ROLE AUTHORITY: Booker is the senior executor and may make bounded local technical decisions within the assigned goal/scope. CP retains global architecture, user-scope changes and major arbitration. Bridges/Ayton/Cameron execute assigned work and report decision needs; they have no product decision authority. Ayton owns automated & physical-device testing (may write tests/artifacts, never product business code); Cameron owns build/packaging/device deployment, release assets & docs (never product business code). A review waiver never grants product decision authority.",
-		"REVIEW POLICY: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default review-exempt (delivery stays reported for fast parent acceptance, or uses deterministic+autoAccept:true for pure machine assertions). Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small non-decision tasks, without requiring autoAccept:true. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. reviewTier:advisory collects independent feedback through the same reviewer lane but NEVER gates settlement: the verdict is recorded verbatim and the worker stays reported for parent acceptance. REWORK HARD BRAKE: after 2 consecutive REWORK rounds on one worker, automatic relaunch stops (worker+review blocked) unless the parent explicitly requeued that round; inspect the receipts, change approach/acceptance, then requeue with team_tasks update. Explicit deterministic + autoAccept:true still requires ALL objective assertions (file:/artifact:, exit code 0); prose test counts are not verified automatically and route to review. CP/parent and review tasks never auto-accept. Exempt reports still need clean complete delivery, tangible evidence and every recognizable machine assertion; incomplete/failed/unverified/pending reports remain reported with rework/verification reasons and blocked dependencies, without an unnecessary automatic reviewer. Existing current-delivery reviewers and CP REWORK obligations remain binding; never cancel old reviewers to apply defaults.",
+		"ROLE AUTHORITY: Head Coach Williams is the sole owner of user intent, global architecture/user-scope decisions, ledger planning, dispatch, major arbitration and final team_goal. CP is the independent read-only referee and may advise, never own a parallel plan. Booker is the senior executor and may make bounded local technical decisions within the assigned goal/scope. Bridges/Ayton/Cameron execute assigned work and report genuine tradeoffs to Williams. Ayton owns automated & physical-device testing (tests/artifacts only); Cameron owns build/packaging/deployment/docs (never product business logic). A review waiver never grants product decision authority.",
+		"REVIEW POLICY: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default review-exempt (delivery stays reported for fast parent acceptance, or uses deterministic+autoAccept:true for pure machine assertions). Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small non-decision tasks, without requiring autoAccept:true. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. reviewTier:advisory collects independent feedback through the same reviewer lane but NEVER gates settlement: the verdict is recorded verbatim and the worker stays reported for parent acceptance. REWORK HARD BRAKE: the configured consecutive-REWORK cap stops automatic relaunch (worker+review blocked) unless the parent explicitly requeued that round; Williams must inspect receipts, clarify AC/change approach, then requeue with a fresh one-round token. No blind Worker/CP ping-pong. Explicit deterministic + autoAccept:true still requires ALL objective assertions (file:/artifact:, exit code 0); prose test counts are not verified automatically and route to review. CP/parent and review tasks never auto-accept. Exempt reports still need clean complete delivery, tangible evidence and every recognizable machine assertion; incomplete/failed/unverified/pending reports remain reported with rework/verification reasons and blocked dependencies, without an unnecessary automatic reviewer. Existing current-delivery reviewers and CP REWORK obligations remain binding; never cancel old reviewers to apply defaults.",
 		"READ MODE: read-only scout/inventory/audit tasks may set readMode:\"snapshot\" to declare they do NOT depend on a writer's uncommitted in-flight output — snapshot reads run in parallel with active writers on the same files (only sharedResources still conflict). Default readMode:\"strict\" waits for in-flight writers to land their writes before the read task may start. readMode:\"snapshot\" requires writePaths=[] and a non-writer role; writer tasks cannot set it. Prefer strict when the read must reflect the writer's final state (review/verification); prefer snapshot for independent reconnaissance, inventory, or code archaeology that tolerates stale reads.",
 		"AUTO-WORKTREE ESCAPE: when a ready writable task conflicts with an in-flight task in the main tree but has no sharedResources conflict and the main tree is clean, the scheduler may provision a task-owned git worktree (isolation:\"worktree\", worktreeOwned:true) so both proceed in parallel. The owning child commits its own changes early; integration is serial via the designated integrator; merged/clean auto-worktrees are reclaimed by /team gc --worktrees (never --force/-D). Only-read tasks and sharedResources conflicts NEVER get auto-worktrees.",
 		]),
+		`REWORK limits in this session: default=${reworkLimits.default}, explicit llm/reviewerRole=${reworkLimits.explicit}.`,
 		"Reported is not done until verified automatic acceptance or independent/parent acceptance. Unknown/interrupted is not stopped. Scope checks are scheduling metadata, NOT a tool permission sandbox. Resource/port/shared-repo hazards must also be represented in dependencies. GOAL_COMPLETE is blocked by unresolved user requests or unfinished tasks.",
 	].join("\n");
 }
@@ -1700,15 +1734,11 @@ export function isDeterministic(task: WorkTask): boolean {
 	return task.reviewTier === "deterministic" && task.autoAccept === true && hasMachineAssertions(task);
 }
 
-/** Role policy only; delivery/evidence/reviewer guards still apply at settlement. */
+/** Compatibility wrapper over the review-policy SSOT; settlement still enforces delivery/evidence guards. */
 export function isReviewExempt(task: WorkTask): boolean {
-	if (isReviewTask(task) || !["booker", "bridges", "ayton", "cameron"].includes(task.role)) return false;
-	// Batch 1 §1.4: reviewTier "none" takes precedence over autoAccept:false for NOT spawning a reviewer;
-	// autoAccept:false then merely leaves the delivery `reported` until explicit parent settlement.
-	if (task.reviewerRole?.trim() || task.reviewTier === "llm") return false;
-	if (task.reviewTier === "none") return true;
-	if (task.autoAccept === false) return false;
-	return task.reviewTier === undefined && (task.role === "ayton" || task.role === "cameron");
+	if (isReviewTask(task)) return false;
+	const policy = decideReviewPolicy(task.role, task);
+	return !policy.spawnReviewerOnDelivery && !policy.automaticSettlement;
 }
 
 // --------------------------------------------------------------------------
@@ -1954,7 +1984,11 @@ export function autoAcceptTask(
 	}
 
 	task.status = "done";
-	task.evidence = [...evidence];
+	// Validate against the full evidence above, but never re-inject its unbounded prose into the ledger.
+	task.evidence = evidence.map(line => line.slice(0, REPORT_INLINE_CLIP));
+	if (task.structuredEvidence?.fullReportPath) {
+		task.evidence.push(`Full report stored at artifact: ${task.structuredEvidence.fullReportPath} (${task.structuredEvidence.sourceLength} chars; inline copy clipped to ${REPORT_INLINE_CLIP})`);
+	}
 	task.acceptanceAudit = acceptanceAuditLines(verdicts);
 	task.reason = "Deterministic auto-acceptance verified by machine assertions (criterion-bound, harness-observed)";
 	task.archivedAt = new Date().toISOString();
@@ -2119,16 +2153,26 @@ function reworkProgressGate(board: WorkLedger, reviewTask: WorkTask, incoming: R
  * back. A requeue through a NEW delivery (retryAsRework/amend/parent requeue that closed the receipt
  * run with a PASS/INCOMPLETE/ESCALATE) therefore resets naturally; an unbroken rework treadmill does not.
  */
-export const CONSECUTIVE_REWORK_BRAKE = 2;
-/** rework-M5: brake threshold for explicitly-requested review lanes (reviewerRole / reviewTier llm). */
-export const CONSECUTIVE_REWORK_BRAKE_EXPLICIT = 4;
+export const CONSECUTIVE_REWORK_BRAKE = 1;
+/** Explicit llm/reviewerRole lanes get one additional round, never an unbounded rephrase loop. */
+export const CONSECUTIVE_REWORK_BRAKE_EXPLICIT = 2;
+
+export interface ReworkBrakeOverrides { reworkBrakeDefault?: number; reworkBrakeExplicit?: number }
+/** Positive integer overrides preserve the hard brake; 0/NaN/fractions never silently disable it. */
+export function getReworkBrakeLimits(overrides?: ReworkBrakeOverrides): { default: number; explicit: number } {
+	const valid = (value: number | undefined, fallback: number) => Number.isSafeInteger(value) && value! >= 1 ? value! : fallback;
+	return {
+		default: valid(overrides?.reworkBrakeDefault, CONSECUTIVE_REWORK_BRAKE),
+		explicit: valid(overrides?.reworkBrakeExplicit, CONSECUTIVE_REWORK_BRAKE_EXPLICIT),
+	};
+}
 export function consecutiveReworkCount(board: WorkLedger, workerTaskId: string): number {
 	const records = reviewRecordsOf(board).filter(record => record.workerTaskId === workerTaskId && !record.discarded);
 	let count = 0;
 	for (let i = records.length - 1; i >= 0; i--) {
 		const record = records[i];
 		const slot = board.tasks.find(t => t.id === record.reviewTaskId);
-		if (slot?.reviewAdvisory) continue; // advisory feedback never gates, so it never brakes either
+		if (record.advisory || slot?.reviewAdvisory) continue; // durable advisory receipts never brake, even after slot reuse
 		if (record.verdict === "REWORK") { count++; continue; }
 		break;
 	}
@@ -2336,7 +2380,7 @@ export function createReviewerTask(board: WorkLedger, workerTask: WorkTask, revi
 		parentTaskId: workerTask.id,
 		autoAccept: false,
 		// Batch 2 §2.2: advisory feedback is collected through the same reviewer lane but never gates.
-		...(workerTask.reviewTier === "advisory" ? { reviewAdvisory: true } : {}),
+		...(decideReviewPolicy(workerTask.role, workerTask).advisory ? { reviewAdvisory: true } : {}),
 		declaredReadOnly: true,
 		// Batch 1 §1.1: reviewers are read-only cp tasks using snapshot reads; staleness is already
 		// handled by deliveryVersion/artefactFingerprint STALE logic, never by strict-write waiting.
@@ -2416,6 +2460,7 @@ export function hasValidReview(board: WorkLedger, workerTask: WorkTask): boolean
 	const owners = canonicalReviewSlots(board, reviewerTaskId(workerTask.id));
 	if (owners.length !== 1) return false;
 	const slot = owners[0];
+	if (slot.reviewAdvisory) return false; // non-gating feedback can never authorize mandatory review
 	if (!slot.reviewedDeliveryVersion || slot.reviewedDeliveryVersion !== version) return false;
 	// A dispatch stamp without any verifiable lease is residual ownership, never a settleable attempt.
 	if (slot.dispatchedAt && !slot.runId && !slot.sessionId) return false;
@@ -2424,12 +2469,12 @@ export function hasValidReview(board: WorkLedger, workerTask: WorkTask): boolean
 	// Legacy unattributed receipts are safe only for a single, unowned, non-executing first epoch.
 	const legacyAttributable = !residualOwnership && history.length === 0 && (slot.reviewEpoch ?? 1) === 1;
 	const currentAttempt = slot.reviewAttemptId;
-	return reviewRecordsOf(board).some(record => {
+	return (board.reviewRecords ?? []).some(record => {
 		if (record.workerTaskId !== workerTask.id) return false;
 		// D4: the PASS gate must honour the receipt's own reviewer identity. Records persisted on disk before
 		// ingestion-time canonical validation existed would otherwise authorise a slot they never reviewed.
 		if (record.reviewTaskId !== slot.id) return false;
-		if (record.verdict !== "PASS" || record.discarded) return false;
+		if (record.verdict !== "PASS" || record.discarded || record.advisory) return false;
 		if (!record.deliveryVersion || !record.observedDeliveryVersion) return false;
 		if (record.deliveryVersion !== version || record.observedDeliveryVersion !== version) return false;
 		const claimed = attemptAttributionOf(record);
@@ -2654,7 +2699,7 @@ export function classifyReviewCurrency(
 export function recordReview(
 	board: WorkLedger,
 	record: ReviewRecord,
-	current?: { deliveryVersion?: string; fingerprint?: string }
+	current?: { deliveryVersion?: string; fingerprint?: string } & ReworkBrakeOverrides
 ): { workerTask: WorkTask; reviewTask: WorkTask } {
 	const submitted = structuredClone(record);
 	const incoming = structuredClone(record);
@@ -2843,6 +2888,9 @@ export function recordReview(
 			...(incoming.reasons.length ? [`Reasons: ${incoming.reasons.join(", ")}`] : []),
 		];
 		if (!terminalWork(workerTask.status)) {
+			// Repair historical advisory deliveries incorrectly parked in reviewing. Never touch a
+			// running/uncertain owner or resurrect terminal work; origin/currency guards already ran.
+			if (workerTask.status === "reviewing") workerTask.status = "reported";
 			workerTask.evidence.push(...advisoryLines);
 			if (effective === "ESCALATE") workerTask.reason = `Advisory review ESCALATE recorded (non-gating): ${incoming.defects[0] || incoming.reasons[0] || "see review evidence"}`;
 		}
@@ -2908,10 +2956,11 @@ export function recordReview(
 			// the automatic-review cap verbatim. They are NOT exempt — an unbounded rephrase loop is still
 			// capped — but the parent that explicitly chose this lane keeps more control.
 			const explicitlyRequested = Boolean(workerTask.reviewerRole) || workerTask.reviewTier === "llm";
-			const brakeCap = explicitlyRequested ? CONSECUTIVE_REWORK_BRAKE_EXPLICIT : CONSECUTIVE_REWORK_BRAKE;
+			const limits = getReworkBrakeLimits(current);
+			const brakeCap = explicitlyRequested ? limits.explicit : limits.default;
 			const consecutive = consecutiveReworkCount(board, workerTask.id);
 			if (consecutive >= brakeCap && !gate.authorization) {
-				const explicitNote = explicitlyRequested ? ` (explicit reviewer lane, cap ${CONSECUTIVE_REWORK_BRAKE_EXPLICIT})` : "";
+				const explicitNote = explicitlyRequested ? ` (explicit reviewer lane, cap ${limits.explicit})` : "";
 				if (!terminalWork(workerTask.status)) workerTask.status = "blocked";
 				workerTask.reason = `Review REWORK hit the hard brake: ${consecutive} consecutive rework rounds on ${workerTask.id}${explicitNote}; automatic relaunch disabled. Parent decision required: inspect the rework receipts, change the approach or the acceptance, then explicitly requeue with team_tasks update {id: "${workerTask.id}", status: "ready", evidence: [...], reason: ...}.`;
 				workerTask.evidence.push(...evidenceLines, `${REWORK_BRAKE_PREFIX} consecutive=${consecutive} cap=${brakeCap}${explicitNote}`);
@@ -3303,6 +3352,9 @@ export interface ReviewPolicyInput {
 }
 
 export interface ReviewPolicyDecision {
+	mode: "blocking" | "exempt" | "deterministic" | "advisory";
+	/** Independent feedback may never move the worker into a blocking review lane. */
+	advisory: boolean;
 	/** Independent reviewer is mandatory for this registration. */
 	requireIndependentReview: boolean;
 	/** Scheduler should create a W-rev-* reviewer child on delivery. */
@@ -3327,94 +3379,39 @@ export function decideReviewPolicy(
 	role: string,
 	input: ReviewPolicyInput,
 ): ReviewPolicyDecision {
+	const decision = (mode: ReviewPolicyDecision["mode"], reason: string): ReviewPolicyDecision => ({
+		mode, advisory: mode === "advisory",
+		requireIndependentReview: mode === "blocking",
+		spawnReviewerOnDelivery: mode === "blocking" || mode === "advisory",
+		automaticSettlement: mode === "deterministic",
+		exemptByDefault: mode === "exempt" || mode === "deterministic",
+		reason,
+	});
+	// An explicitly selected reviewer changes WHO provides advisory feedback, never its non-gating nature.
+	if (input.reviewTier === "advisory") {
+		return decision("advisory", 'reviewTier "advisory" collects non-gating independent feedback');
+	}
 	if (input.reviewerRole?.trim() || input.reviewTier === "llm") {
-		return {
-			requireIndependentReview: true,
-			spawnReviewerOnDelivery: true,
-			automaticSettlement: false,
-			exemptByDefault: false,
-			reason: input.reviewerRole?.trim()
-				? `explicit reviewerRole ${input.reviewerRole} forces independent review`
-				: 'reviewTier "llm" forces independent review',
-		};
+		return decision("blocking", input.reviewerRole?.trim()
+			? `explicit reviewerRole ${input.reviewerRole} forces independent review`
+			: 'reviewTier "llm" forces independent review');
 	}
 	if (input.reviewTier === "none") {
-		// Batch 1 review L1 (documented spec deviation from AGENTS.md §4): reviewTier "none" takes
-		// precedence over autoAccept:false — no reviewer spawns and the autoAccept:false signal is
-		// effectively dropped (the delivery routes to parent acceptance exactly like a plain "none"
-		// task). This is the deliberate TASK.md Batch-1 §1.4 semantic; operators who want an explicit
-		// review must use reviewTier "llm" or reviewerRole instead of autoAccept:false.
-		return {
-			requireIndependentReview: false,
-			spawnReviewerOnDelivery: false,
-			automaticSettlement: false,
-			exemptByDefault: true,
-			reason: 'reviewTier "none" waives reviewer spawn (takes precedence over autoAccept:false)',
-		};
-	}
-	if (input.reviewTier === "advisory") {
-		// Batch 2 §2.2: advisory feedback is collected through the SAME independent review lane but
-		// NEVER gates settlement — recordReview writes it as annotation and the worker stays in its
-		// current settlement lane (reported/parent acceptance), so a slow advisory review cannot stall
-		// progress. Escalation remains meaningful only as visible parent advice.
-		return {
-			requireIndependentReview: false,
-			spawnReviewerOnDelivery: true,
-			automaticSettlement: false,
-			exemptByDefault: false,
-			reason: 'reviewTier "advisory" collects non-gating independent feedback',
-		};
+		return decision("exempt", 'reviewTier "none" waives reviewer spawn (takes precedence over autoAccept:false)');
 	}
 	if (input.reviewTier === "deterministic" && input.autoAccept === true) {
-		return {
-			requireIndependentReview: false,
-			spawnReviewerOnDelivery: false,
-			automaticSettlement: true,
-			exemptByDefault: true,
-			reason: "deterministic+autoAccept automatic settlement route",
-		};
-	}
-	if (input.declaredReadOnly) {
-		// Batch 1 review L2: this exemption did not exist in the pre-Batch-1 ad-hoc rules — a bridges
-		// scouting task with declaredReadOnly:true previously still went through default review.
-		// It is a deliberate widening consistent with AGENTS.md §2/§4 ("routine code/log scouting
-		// (declaredReadOnly: true)", "small non-decision edits or read-only scouting may use
-		// reviewTier none"): a task that writes nothing cannot invalidate review by definition,
-		// and its report is still parent-accepted on evidence — exemption never auto-settles.
-		return {
-			requireIndependentReview: false,
-			spawnReviewerOnDelivery: false,
-			automaticSettlement: false,
-			exemptByDefault: true,
-			reason: "declared read-only task is review-exempt",
-		};
+		return decision("deterministic", "deterministic+autoAccept automatic settlement route");
 	}
 	if (input.autoAccept === false) {
-		return {
-			requireIndependentReview: true,
-			spawnReviewerOnDelivery: true,
-			automaticSettlement: false,
-			exemptByDefault: false,
-			reason: "autoAccept:false explicitly requests independent review",
-		};
+		return decision("blocking", "autoAccept:false explicitly requests independent review");
 	}
-	// Unset tier: role defaults. cp consults (non-review cp tasks) are session-scoped helpers.
+	if (input.declaredReadOnly) {
+		return decision("exempt", "declared read-only task is review-exempt by default (explicit review opt-in still applies)");
+	}
 	if (role === "cp" || role === "ayton" || role === "cameron" || role === "parent") {
-		return {
-			requireIndependentReview: false,
-			spawnReviewerOnDelivery: false,
-			automaticSettlement: false,
-			exemptByDefault: true,
-			reason: `${role} default review-exempt`,
-		};
+		return decision("exempt", `${role} default review-exempt`);
 	}
-	return {
-		requireIndependentReview: true,
-		spawnReviewerOnDelivery: true,
-		automaticSettlement: false,
-		exemptByDefault: false,
-		reason: `${role} product-code default requires independent review`,
-	};
+	return decision("blocking", `${role} product-code default requires independent review`);
 }
 
 // --------------------------------------------------------------------------
@@ -4018,7 +4015,7 @@ export interface StructuredEvidence {
 }
 
 /** Inline evidence clipping budget, kept in lockstep with the extensions/team.ts ingestion path. */
-export const REPORT_INLINE_CLIP = 6000;
+export const REPORT_INLINE_CLIP = 1800;
 
 const COUNTS_RE = /(\d+)\s+(?:passed|passing)(?:\s*[,;/+]\s*(\d+)\s+fail(?:ed|ing)?)?/i;
 const FAIL_COUNTS_RE = /(\d+)\s+fail(?:ed|ing)?(?:\s*[,;/+]\s*(\d+)\s+pass(?:ed|ing)?)?/i;

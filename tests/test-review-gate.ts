@@ -69,18 +69,20 @@ test('a stale PASS from an older delivery version does not count', () => {
 	assert.equal(hasValidReview(board, worker), false);
 });
 
-test('REWORK sends the worker back to ready with defects and bumps retryCount', () => {
+test('first default REWORK hits the hard brake, retains defects/NEXT and consumes no retry', () => {
 	const board = setup();
 	const worker = board.tasks[0];
 	const out = recordReview(board, review({
 		verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker),
 		defects: ['slot not released'], nextActions: ['use occupiesSlot in runningCount'],
 	}));
-	assert.equal(out.workerTask.status, 'ready');
-	assert.equal(out.workerTask.retryCount, 1);
+	// Phase 1 stops the automatic lane on its first REWORK; parent arbitration is required.
+	assert.equal(out.workerTask.status, 'blocked');
+	assert.equal(out.workerTask.retryCount ?? 0, 0);
 	assert.ok(out.workerTask.evidence.some(e => e.includes('slot not released')));
-	assert.ok(out.workerTask.evidence.some(e => e.startsWith('[NEXT] use occupiesSlot')));
-	assert.equal(out.reviewTask.status, 'superseded');
+	assert.ok(out.workerTask.evidence.some(e => e.includes('Next: use occupiesSlot')));
+	assert.equal(out.reviewTask.status, 'blocked');
+	assert.ok(reviewRecordsOf(board).at(-1)!.nextActions.includes('use occupiesSlot in runningCount'));
 });
 
 test('INCOMPLETE keeps the worker reported and blocks the review pending parent action', () => {

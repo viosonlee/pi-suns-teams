@@ -414,7 +414,13 @@ try {
   h2.append(childId, { role: "assistant", content: [{ type: "text", text: child.text }], stopReason: "stop" });
   const round2Start = await h2.emit("before_agent_start", { systemPrompt: "sys", prompt: "" });
   assert.equal(round2Start.message?.customType, "pi-web:subagent-notification");
-  assert.match(round2Start.message.content, /round 2/);
+  // The second attempt still notifies exactly once, but its full text stays in the artifact.
+  assert.ok(round2Start.message.content.length <= 1200);
+  assert.doesNotMatch(round2Start.message.content, /Conclusion: PASS \(round 2\)/);
+  const fullReportPath = round2Start.message.content.match(/Full report artifact: ([^\n]+)/)?.[1];
+  assert.ok(fullReportPath);
+  const { readFileSync } = await import("node:fs");
+  assert.match(readFileSync(fullReportPath, "utf8"), /round 2/);
   assert.equal(h2.task("W-reload-nodup").completedNotifiedRunId, secondRunId);
   await h2.emit("session_shutdown");
  });

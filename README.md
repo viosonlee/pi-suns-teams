@@ -4,9 +4,9 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20WSL2-orange.svg)](#)
 [![pi](https://img.shields.io/badge/pi-extension-brightgreen.svg)](#)
 
-**pi-teams** 是专为 [`pi`](https://github.com/earendil-works/pi) 打造的**五人多智能体协作工作流插件（Phoenix Suns CP-parent 架构）**。
+**pi-teams** 是专为 [`pi`](https://github.com/earendil-works/pi) 打造的**Williams 主会话唯一总控 + CP 独立只读裁判 + 四类执行角色**协作插件。
 
-它彻底解决单智能体在应对中大型复杂开发任务时的三大痛点：
+它用于缓解中大型任务的以下问题；实际 Token、墙钟与质量收益需要同模型、同验收清单的 A/B 实测，不能仅从代理数量推断：
 1. **上下文膨胀（Context Explosion）**：任务跑久了上下文塞满无用日志与代码堆栈，导致模型变笨或触发截断。
 2. **缺乏独立复核（Lack of Independent Review）**：由编写代码的同一个 Agent 自己检查自己，极易产生盲区与代码幻觉。
 3. **长期任务漂移（Goal Drift）**：多轮会话后忘记原始验收标准或未交付完成即草草汇报完成。
@@ -17,27 +17,37 @@
 
 `pi-teams` 将复杂软件工程任务拆解为具有严格职责边界的五人制团队：
 
-| 角色 | 代号 | 权限约束 | 职责定位 | 默认思考等级 |
+| 角色 | 代号 | 权限约束 | 职责定位 | 思考等级 |
 |---|---|---|---|---|
-| **Chris Paul (`cp`)** | `cp` | **严格只读** (`read, bash, grep, find, ls` + `bwrap` 只读沙盒) | **独立 Code Reviewer / 架构仲裁**：专门审查 `booker`/`bridges` 的业务代码变更（`W-rev-*`）与全局架构仲裁，不干跑腿侦察；主会话担任 **Head Coach（总控）**负责拆解、调度与终验。 | `max` |
-| **Devin Booker** | `booker` | **读写** (`read, bash, edit, write, ...`) | **核心架构攻坚专家**：复杂实现、跨模块重构、并发/协议与疑难排障；**不再兼职跑常规测试或实机部署**。业务实现默认经过 `cp` 独立复核把关（纯分析可 `reviewTier: "none"`）。 | `high` |
-| **Mikal Bridges** | `bridges` | **读写** (`read, bash, edit, write, ...`) | **主力研发 & 只读侦察**：日常功能、Bugfix、代码/日志侦察（`declaredReadOnly: true`）与分支集成。业务改动默认经过 `cp` 复核，小改/侦察可 `reviewTier: "none"` 秒过。 | `high` |
-| **Deandre Ayton** | `ayton` | **测试与实机验证** (`read, bash, edit, write, grep, find, ls`，写权限受 `writePaths` 约束) | **全能 QA & 实机测试工程师**：单元/集成/回归测试、UIQA 与**授权实机/物理设备巡检**，允许在 `tests/`/`artifacts/` 等测试目录写入脚本/日志/截图，**严禁修改产品源码**。默认**免 `cp` 二审**（主会话验收或确定性断言自动过账）。 | `medium` |
-| **Cameron Johnson** | `cameron` | **读写** (`read, bash, edit, write, ...`) | **Release & Ops + 文档管家**：编译打包、测试环境/实机推包部署、发布清单、CHANGELOG/README、验收矩阵一致性核对（不改产品逻辑，不重复 Ayton 的测试）。默认**免 `cp` 二审**。 | `medium` |
+| **Chris Paul** | `cp` | **严格只读**（Native 支持 `bwrap`，Hosted 以宿主/扩展实际能力为准） | **独立裁判**：先看 diff 与 harness 证据，仅在 AC/契约内 P0/P1 缺陷上要求返工；无阻断缺陷且 AC 已验证必须 PASS，风格建议进 ADVISORY。Williams 独占规划、仲裁与最终收口。 | 按角色配置 |
+| **Devin Booker** | `booker` | **读写** | **复杂实现专家**：并发、协议、跨模块与疑难修复；不承接例行构建/部署。产品代码默认独立审核；常规明确切片可用机器验收或显式免审，保留阶段末组合审核。 | 按角色配置 |
+| **Mikal Bridges** | `bridges` | **读写** | **常规开发与侦察**：执行既定方向；`declaredReadOnly` 侦察默认不建 reviewer，交付仍需 Williams 接受。 | 按角色配置 |
+| **Deandre Ayton** | `ayton` | **仅测试/产物范围写入与授权实机 QA** | 测试、回归、UIQA、日志与截图；禁止修改产品业务代码。默认免 CP 二审，但仍需证据验收。 | 按角色配置 |
+| **Cameron Johnson** | `cameron` | **构建/部署/文档范围写入** | 打包、部署、发布与追溯；不改核心业务逻辑，不重复 Ayton 测试。默认免 CP 二审。 | 按角色配置 |
 
 ---
 
 ## ✨ 关键特性
 
 - **动态账本与 DAG 任务队列（Team Ledger）**：支持将需求分解为 `Q-*` 需求与 `W-*` 有序工单，支持任务插队（`front/tail/before/after`）、读写冲突（Scope Collision）自动排队与依赖拓扑检查。
-- **按任务选择独立复核（Review Protocol）**：需要复核的任务由不同 Agent 审查 Diff 与证据，杜绝“自写自审”；Booker 默认交付和显式 `reviewTier: "none"` 的小型非决策任务可豁免工单复核，显式复核/确定性门禁与已有复核义务仍保留（见下节）。
+- **审核策略 SSOT**：接收、自动结算与手动验收统一消费 `decideReviewPolicy()`。Booker/Bridges 产品实现默认独立审核；Ayton/Cameron、只读侦察、非审核 CP 简报及显式 `none` 默认停在 `reported` 由 Williams 接受；`advisory` 旁路审核不会把 worker 卡进 `reviewing`。
 - **中断恢复对账（Reconcile）**：网络闪断、会话中断或超时后，无需重跑，通过 `/team reconcile` 自动读取底层 JSONL 恢复子会话结果与分支状态。
 - **孤儿会话垃圾回收（GC）**：长期运行产生的庞大历史子任务会自动物理归档至 `sessions-archive/`，保证主扫描器轻量秒开。
 - **双模式自由切换**：支持 `standard`（标准模式）、`economy`（经济成本优先）与 `strict`（严格规范模式）。
-- **零数值硬编码**：移除虚假的并发数与调用次数熔断，模型单价实时从 `~/.pi/agent/models.json` 动态读取。
+- **明确运行上限**：默认 20 并发槽；连续 REWORK 默认 1 次、显式审核 2 次即阻断自动续跑（可配置）。无费用/调用数/目标轮数硬预算不等于没有可靠性刹车。
 - **双运行器**：在 pi-web 中，新的子 Agent 优先通过宿主的受跟踪子会话运行，侧栏实时收到创建与状态通知；在 CLI 中仍使用独立 `pi --mode json` 进程。已有原生进程子会话保持原方式恢复，不在运行中迁移。宿主启动失败不会偷偷改用另一种方式重复派发。团队任务统一通过 `Agent` 派发，避免绕过台账重复执行。
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
+
+### 未发布优化：预算、SSOT 与审核卫生（Commit 1）
+
+- 主会话完成通知总长 <=1200 字符，只保留状态/verdict、变更路径、机器审计、最多 3 条要点/阻塞及完整报告指针，不再把正文灌入 followUp。账本单次报告内联 <=1800 字符；完整内容照旧写入 `team-reports/`，结构化证据照旧从完整报告提取。
+- 恢复报告正文 <=2500 字符/80 行，保留头尾与单独的完整报告路径；CP 证据摘录 <=2000 字符。截短通知不会改变真实命令观测、fresh artifact 或指纹防陈旧验收。
+- 阻断审核任务没有当前有效 PASS 时，手动 `done` 需非空 `reason`，以 `[MANUAL_REVIEW_WAIVER]` 留痕；活跃/不确定租约、活跃审核与机器 FAIL 不可豁免。Advisory 只提供反馈，可修复历史 `reviewing` 卡态且不复活终态 worker。
+- `parentScoutQuota` 默认 **6**，轻量 `read` 上限 **240 行**。`defaultConfig()` fallback 与 `config/team.default.json` 一致；公开 schema 暴露只读/快照/共享资源/隔离/侦察与 `amend.publish`。
+- `reworkBrakeDefault: 1`、`reworkBrakeExplicit: 2` 可在 `team.json` 调回旧 `2/4`。刹车判定在计入本次 REWORK 后执行：普通默认首个 REWORK 即 blocked；Williams 明确裁决后才能给新一轮 requeue token，不能静默乒乓。
+- Williams 按 Solo（1–2 已知文件，不开 Teams）/轻委派（2–5 文件或实现+测试）/完整 Teams（>=3 真并行切片、高风险或长链路）路由。复杂目标先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，按验证闭环合并接口与调用方，常规片段优先机器验收并保留阶段末单次组合 CP 审核。
+- 本段描述工作分支能力，未执行安装/发布；下方版本段落是历史记录，不覆盖当前默认。
 
 ### v1.3.3 — 子セッション名と要求の関連付け
 
@@ -54,7 +64,7 @@
 ### v1.3.0：人话汇报、反问硬拦截、轻侦察配额与自动裂变并行门禁
 
 - **Phase A 人话汇报与反问硬拦截（根治「W-112 天书」与无背景反问）**：新增 `humanTaskLabel` / `humanTaskWithStatus` / `humanizeNextTaskEntry`，将调度器、门禁、`ledgerPrompt`、`describeScopeHold` 与 `Auto-dispatched` 回显统一改为「功能标题 + 涉及文件 + 角色 + 内部号」前置；新增 `humanQuestionGuard` 拦截向用户抛出裸 `W-*`/`Q-*`/`D-*`/`del_*`、无背景（`detail < 30` 字）、选项缺影响说明（每个非 `custom` 选项均须 `detail >= 20` 字）或裸二元标签（是/否/允许/拒绝）的 `ask_user` / `request_human_intervention`；新增 `buildUserDecisionCard` 生成含「需要你决定的事 / 正在并行推进 / 已完成的功能模块 / 进度概览」的中文决策卡，并在 `team_tasks` 与 `yield` 阻塞处自动附带。
-- **Phase B 轻侦察配额、自动裂变与防挤牙膏门禁（根治「拆不好 / 串行挤牙膏」）**：新增 `parentScoutQuota`（默认每轮 3 次轻量只读定位，`read` 自动封顶 120 行，严禁主会话跑构建/测试）并重写 `buildPolicy` 三段式拆单工作流；新增 `suggestTaskSplit` 确定性拆分方案与 `autoSplit: true` 自动裂变入账（生成并行分片 + 串行集成单），支持 `scouting: true` 两阶段探测单（自动派生只读 `W-scout-*` + `planned` 意图单，`amend` 回填 `writePaths` + `publish: true` 激活），并用 `isSubstantiveWaiver` 严堵敷衍豁免；新增 `shouldWarnTrickle` 防挤牙膏门禁（未分解需求仍存且仅 ≤1 任务在跑时拦截提醒一次，二次调用放行防死锁）。
+- **Phase B 轻侦察配额、自动裂变与防挤牙膏门禁（根治「拆不好 / 串行挤牙膏」）**：新增 `parentScoutQuota`（发布时每轮 3 次/120 行；当前默认已更新为 6 次/240 行，仍禁止主会话在 Teams 中跑构建/测试）并重写 `buildPolicy` 三段式拆单工作流；新增 `suggestTaskSplit` 确定性拆分方案与 `autoSplit: true` 自动裂变入账（生成并行分片 + 串行集成单），支持 `scouting: true` 两阶段探测单（自动派生只读 `W-scout-*` + `planned` 意图单，`amend` 回填 `writePaths` + `publish: true` 激活），并用 `isSubstantiveWaiver` 严堵敷衍豁免；新增 `shouldWarnTrickle` 防挤牙膏门禁（未分解需求仍存且仅 ≤1 任务在跑时拦截提醒一次，二次调用放行防死锁）。
 - **验证**：`npm test` 51/51 测试文件全部通过（新增 `tests/test-team-human-reporting.ts` 35 项、`tests/test-team-decomposition-parallel.ts` 21 项）。
 
 ### v1.2.9：交互式模型与备用链配置
@@ -69,7 +79,7 @@
 ### v1.2.8：收口/纠偏原语、结构化证据、审查刹车、Draining 与原子派发
 
 - **Batch 1 收口死锁打通与撤回/纠偏原语**：`team_tasks update` 元数据结算（非 live 目标的 `done/cancelled/superseded`）与无关 write-vs-read 锁解耦，消除「`yield` 催结算、`update` 拒结算」死锁；`W-rev-*` 审查任务默认 `readMode:"snapshot"`，不再阻塞同文件修复单派发（STALE 由 `deliveryVersion`/`fingerprint` 判定）；新增一等公民 `action:"cancel"`（native/hosted 统一停止尝试，fail-closed：停止未确认绝不释放 lease）与 `action:"steer"` 受控父子通信；`WorkTask` 新增可变 `brief`/`briefHistory`，`action:"amend"` 原地修正 brief/acceptance/scope，`retryAsRework` 原地重试避免编号膨胀；统一 `decideReviewPolicy`，`manualDispatch` 继承到自动审查/返工任务，schedulerPump 不再偷跑手动任务。
-- **Batch 2 结构化证据、审查刹车、上下文减负与 Draining**：一等 `structuredEvidence`（commands/artifacts/gitSha）+ artifact 持久化，超长汇报落盘引用而非截断丢尾；`reviewTier:"advisory"` 非门禁审查；连续 2 轮零进展 REWORK 自动止损升级（`classifyReworkProgress` 纯函数），显式 reviewer 审查不受刹车压制；`ledgerPrompt`/`team_goal`/`reconcileBacklog` 输出裁剪封顶并显式列出 `uncoveredRequests`；`draining` 模式禁止派新任务仅收尾在飞；`classifyInputKind` 区分情绪/反馈与指令，杜绝幽灵 `Q-*`，mustAct 指令永不误丢。
+- **Batch 2 结构化证据、审查刹车、上下文减负与 Draining**：一等 `structuredEvidence`（commands/artifacts/gitSha）+ artifact 持久化，超长汇报落盘引用而非截断丢尾；`reviewTier:"advisory"` 非门禁审查；零进展 REWORK 自动止损升级（`classifyReworkProgress`）；历史阈值已被当前可配置的普通 1/显式 2 连续返工刹车替代，显式 reviewer 不再无限绕过刹车；`ledgerPrompt`/`team_goal`/`reconcileBacklog` 输出裁剪封顶并显式列出 `uncoveredRequests`；`draining` 模式禁止派新任务仅收尾在飞；`classifyInputKind` 区分情绪/反馈与指令，杜绝幽灵 `Q-*`，mustAct 指令永不误丢。
 - **Batch 3 派活原子性、扇出提示与生命周期视图**：`rollbackToDraft` 原子失败补偿（自动派发全失败回滚 draft 不留废单）；write-write 冲突报错内置 worktree 扇出+串行集成方案；破坏操作派发前强制本地只读验证证据门禁；`validateSubagentMetadata` 识别 hosted 子会话消除 `foreign-parent` 误报；统一只读生命周期视图（`action:"status"`：`status/terminated/writesCommitted/liveConflictHolder`）。
 - **改造：auto-worktree 调度接线与 reviewing 只读放行**：冲突写者自动供给隔离 worktree（fail-closed）；reviewing 持有者不再阻塞主树严格只读候选，writer 仍受保护。
 - **验证**：`npm test` 40/40 通过（新增 batch1/2/3 专项套件 100+ 断言）；全程未经真实在线部署验证，破坏性操作检测为启发式护栏而非安全边界。
@@ -122,11 +132,11 @@
 
 ### v1.1.4：决策权限、工单复核与完成条件
 
-- **Booker 默认豁免**：`reviewTier` 未设置时不生成 CP 复核工单，交付后任务停在 `reported`，由主 CP 检查证据后一句话验收；Booker 可在任务及用户范围内做有界技术决策。重要/全局架构、用户范围变更、重大仲裁仍归 CP/main。
+- **历史 Booker 豁免已替代**：当前 Booker/Bridges 产品实现默认独立 CP 审核；明确 `none`、只读侦察和符合条件的确定性验收可减少仪式。Booker 保留有界技术决策，用户范围/全局仲裁与最终收口属于 Williams。
 - **小工单显式豁免**：`reviewTier: "none"` 让小型、细粒度、非决策任务不生成 worker review，适用于 Bridges/Ayton/Cameron 的常规指定读写/检查；不增加工具权限，也不赋予自主决策权。真实取舍或缺失选择需上报，不能把执行豁免变成决策授权。
-- **显式复核优先**：`reviewTier: "llm"`、`autoAccept: false` 或显式 `reviewerRole` 要求独立复核（包括 Booker；`autoAccept: false` 优先于豁免）。显式 `reviewTier: "deterministic"` 保留机器断言门禁：`autoAccept: true` 且全部验收条件都是客观机器断言（`file:` / `artifact:` / `exit code 0`）时才自动结算，否则仍需复核。报告文字里的“N passed / N failed”**不再**参与自动判定——把自由文本当通过/失败信号只会误判。已有 reviewer 义务不会自动取消或被追溯绕过。
-- **豁免只改派发，不自动判定完成**：豁免任务不会根据报告里的措辞自动标 `done`（先后出过“将来时”被当成完成、`Status: pending` 配 `PASS` 被接受等问题）。唯一自动结算路径是 deterministic 客观断言（文件存在、退出码）；豁免交付一律由主 CP 验收，也仍然检查依赖是否完成。
-- **完成不是结束一轮对话**：报告必须包含实际干净交付与证据；待集成/清理、失败、中止、未验证结果不得标记 `done`。主 CP 仍须最终审核整个目标，并在关联任务与验收条件全部核实后关闭需求；工单豁免不是用户目标完成。
+- **显式策略精确优先级**：`reviewerRole`、`llm` 或 `autoAccept: false` 请求审核，但显式 `none` 优先于 `autoAccept: false` 的 spawn（不覆盖 reviewerRole）。`deterministic + autoAccept: true` 仅在 ALL AC 机器验证后自动结算：fresh `file:`/`artifact:` 与指定命令真实 exit 0；裸 `exit code 0` 或“N passed”不是命令证据。已有阻断 reviewer 不能静默取消；无当前 PASS 的手动免审必须 reason 留痕。
+- **豁免只改派发，不自动判定完成**：豁免任务不会根据报告里的措辞自动标 `done`（先后出过“将来时”被当成完成、`Status: pending` 配 `PASS` 被接受等问题）。唯一自动结算路径是 deterministic 客观断言（文件存在、退出码）；豁免交付一律由 Williams 验收，也仍然检查依赖是否完成。
+- **完成不是结束一轮对话**：报告必须包含实际干净交付与证据；待集成/清理、失败、中止、未验证结果不得标记 `done`。Williams 仍须最终审核整个目标，并在关联任务与验收条件全部核实后关闭需求；工单豁免不是用户目标完成。
 - **沟通语言**：内部任务 brief、验收条件与报告使用 English；面向用户的语言不受限制。
 
 #### 三个简短完整工单示例
@@ -135,7 +145,7 @@
 
 ```typescript
 tools.team_tasks({ action: "add", tasks: [
-  { // Booker default: bounded technical decisions; no implicit CP worker review.
+  { // Booker default: bounded technical decisions with independent CP review.
     id: "W-1", title: "Fix the bounded cache race", role: "booker",
     requestIds: ["Q-1"], dependsOn: [],
     readPaths: ["src/cache.ts", "tests/cache.test.ts"],

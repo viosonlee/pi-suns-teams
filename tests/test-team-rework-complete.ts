@@ -200,12 +200,14 @@ async function runAcceptanceSuite() {
 		const reworkOrigin = reviewCompletionOrigin(markDispatched(b, revTask.id, revTask.role, "run-review-dev-1"));
 		assert.ok(reworkOrigin, "Reviewer origin must be captured from its dispatch lease");
 		const reworkResult = completeReviewTask(b, "W-rev-dev", "REWORK", ["Missing boundary validation in feat.ts"], reworkOrigin);
-		assert.equal(reworkResult.workerTask.status, "ready");
-		assert.equal(reworkResult.workerTask.retryCount, 1);
-		assert.equal(reworkResult.reviewTask.status, "superseded");
+		assert.equal(reworkResult.workerTask.status, "blocked");
+		assert.equal(reworkResult.workerTask.retryCount ?? 0, 0);
+		assert.equal(reworkResult.reviewTask.status, "blocked");
 		assert.ok(reworkResult.workerTask.evidence.some(e => e.includes("Missing boundary validation")));
+		// Phase 1 requires a reason-backed parent requeue before the second worker attempt.
+		updateTask(b, { id: "W-dev", status: "ready", evidence: ["Williams inspected the missing boundary validation"], reason: "Authorize one targeted repair after arbitration" });
 
-		// 5. Worker runs second attempt (rework)
+		// 5. Worker runs the parent-authorized second attempt (rework)
 		markDispatched(b, "W-dev", "bridges", "run-dev-2");
 		b.tasks[0].status = "reviewing";
 

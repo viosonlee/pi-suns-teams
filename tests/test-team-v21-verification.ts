@@ -572,7 +572,7 @@ async function runVerification() {
 		// Now downstream task is unlocked and ready!
 		assert.equal(readyTasks(b).some(t => t.id === "W-downstream"), true);
 
-		// Scenario B: Worker -> Reviewer -> REWORK -> worker ready for retry, reviewer superseded
+		// Scenario B: Phase 1 first REWORK -> parent-arbitration hold, with immutable defect evidence
 		const tWorkerB = addTasks(b, [{
 			id: "W-work-b",
 			title: "Parser module",
@@ -590,10 +590,10 @@ async function runVerification() {
 
 		// Reviewer returns REWORK verdict:
 		completeReviewTask(b, revTaskB.id, "REWORK", ["Memory leak in token buffer; rework needed"]);
-		assert.equal(tWorkerB.status, "ready", "Worker task must return to ready state for rework");
-		assert.equal(tWorkerB.retryCount, 1, "Retry count must be incremented");
-		assert.equal(revTaskB.status, "superseded", "Old review task must be superseded");
-		assert.match(tWorkerB.evidence.at(-1)!, /Memory leak/);
+		assert.equal(tWorkerB.status, "blocked", "First default REWORK must require Williams arbitration");
+		assert.equal(tWorkerB.retryCount ?? 0, 0, "A hard-brake hold does not consume a retry");
+		assert.equal(revTaskB.status, "blocked", "Reviewer retains the parent-decision hold");
+		assert.ok(tWorkerB.evidence.some(line => /Memory leak/.test(line)));
 	});
 
 	// -------------------------------------------------------------------------

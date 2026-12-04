@@ -454,11 +454,13 @@ test('records are append-only: an earlier attempt object is never replaced in pl
 	const { board, worker } = boardWithDeliveredWorker();
 	const rev = createReviewerTask(board, worker);
 	const version = deliveryVersionOf(worker);
-	recordReview(board, receipt({ verdict: 'REWORK', deliveryVersion: version, defects: ['first defect'], raw: 'VERDICT: REWORK\nDEFECTS:\n- first defect' }));
+	// The first REWORK now archives a hold; retain origin for later distinct receipts from that epoch.
+	const capturedOrigin = reviewCompletionOrigin(rev)!;
+	recordReview(board, receipt({ ...capturedOrigin, verdict: 'REWORK', defects: ['first defect'], raw: 'VERDICT: REWORK\nDEFECTS:\n- first defect' }));
 	const firstObject = reviewRecordsOf(board)[0];
 	const snapshot = structuredClone(firstObject);
 	worker.status = 'reported';
-	recordReview(board, receipt({ reviewTaskId: rev.id, verdict: 'REWORK', deliveryVersion: version, defects: ['second defect'], raw: 'VERDICT: REWORK\nDEFECTS:\n- second defect' }));
+	recordReview(board, receipt({ ...capturedOrigin, reviewTaskId: rev.id, verdict: 'REWORK', defects: ['second defect'], raw: 'VERDICT: REWORK\nDEFECTS:\n- second defect' }));
 	assert.equal(reviewRecordsOf(board).length, 2);
 	assert.deepEqual(reviewRecordsOf(board)[0], snapshot, 'the first attempt record is untouched');
 	assert.equal(reviewRecordsOf(board)[0].raw, 'VERDICT: REWORK\nDEFECTS:\n- first defect');
@@ -663,7 +665,7 @@ test('D4 all historical evidence survives 3+ slot reuses, including epochs with 
 			recordReview(board, receipt({
 				reviewTaskId: rev.id, workerTaskId: worker.id, verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker),
 				attemptId: attemptIdOf(rev), reasons: ['style only'], raw: 'epoch3 rework raw report',
-			}));
+			}), { reworkBrakeDefault: 2 }); // isolate historical slot recycling from the new first-round brake
 			assert.equal(rev.status, 'superseded');
 		} else {
 			rev.status = 'superseded';
@@ -847,9 +849,9 @@ test('R3 completeReviewTask FAIL maps to REWORK for the captured current origin'
 	assert.ok(observeTask(board, 'rev-run-1', undefined, 'reported'));
 	const retryBefore = worker.retryCount || 0;
 	const out = completeReviewTask(board, rev.id, 'FAIL', ['missing boundary'], origin);
-	assert.equal(out.workerTask.status, 'ready');
-	assert.equal(worker.retryCount, retryBefore + 1);
-	assert.equal(out.reviewTask.status, 'superseded');
+	assert.equal(out.workerTask.status, 'blocked', 'Phase 1 first default REWORK requires arbitration');
+	assert.equal(worker.retryCount || 0, retryBefore, 'a held round consumes no retry');
+	assert.equal(out.reviewTask.status, 'blocked');
 	assert.equal(reviewRecordsOf(board).at(-1)!.verdict, 'REWORK');
 });
 
@@ -1535,7 +1537,9 @@ test('R5 repeated identical-fingerprint REWORK holds instead of relaunching; an 
 		checks: [{ criterion: 'a passes', status: 'pass' as const, evidence: 'src/mod.ts:1' }],
 	};
 	const rev1 = createReviewerTask(board, worker, 'cp', 'fp-same');
-	const first = recordReview(board, receipt({ ...common, reviewTaskId: rev1.id, verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker), raw: 'REWORK report 1' }));
+	// Isolate the unchanged no-progress/token gate: legacy cap=2 permits the initial baseline round.
+	// The new default first-round hard brake is asserted separately above and in v140 contracts.
+	const first = recordReview(board, receipt({ ...common, reviewTaskId: rev1.id, verdict: 'REWORK', deliveryVersion: deliveryVersionOf(worker), raw: 'REWORK report 1' }), { reworkBrakeDefault: 2, fingerprint: 'fp-same' });
 	assert.equal(first.workerTask.status, 'ready', 'the first REWORK has a progress baseline to establish');
 	assert.equal(first.workerTask.retryCount, 1);
 
@@ -1610,7 +1614,8 @@ test('R5 three same-slot identical REWORK receipts are retained as lineage but n
 	};
 	const rev = createReviewerTask(board, worker, 'cp', 'fp-same');
 	const version = deliveryVersionOf(worker);
-	const first = recordReview(board, receipt({ ...common, reviewTaskId: rev.id, verdict: 'REWORK', deliveryVersion: version, raw: 'same-slot REWORK 1' }));
+	// Isolate closed-slot replay semantics from the separately tested new first-round brake.
+	const first = recordReview(board, receipt({ ...common, reviewTaskId: rev.id, verdict: 'REWORK', deliveryVersion: version, raw: 'same-slot REWORK 1' }), { reworkBrakeDefault: 2, fingerprint: 'fp-same' });
 	assert.equal(first.workerTask.status, 'ready');
 	assert.equal(first.workerTask.retryCount, 1);
 	const settledWorker = structuredClone(worker);

@@ -53,10 +53,11 @@ function cfgWith(overrides: Record<string, unknown> = {}): TeamConfig {
 }
 
 // ── 交付 1: light-scout quota ───────────────────────────────────────────────────────────────────────
-await test("scout quota: default is 3 and 0 disables the cap", () => {
-	assert.equal(cfgWith().parentScoutQuota, 3, "shipped default must allow real locating");
+// Phase 1 doubles the locating budget; explicit quota=3 algorithm tests below stay unchanged.
+await test("scout quota: default is 6 and 0 disables the cap", () => {
+	assert.equal(cfgWith().parentScoutQuota, 6, "shipped default must allow real locating");
 	assert.equal(cfgWith({ parentScoutQuota: 0 }).parentScoutQuota, 0, "0 disables the cap");
-	assert.equal(cfgWith({ parentScoutQuota: "lots" as unknown as number }).parentScoutQuota, 3, "non-numeric falls back to the default");
+	assert.equal(cfgWith({ parentScoutQuota: "lots" as unknown as number }).parentScoutQuota, 6, "non-numeric falls back to the default");
 });
 
 await test("scout quota: first N probes pass and the N+1-th blocks with actionable guidance", () => {
@@ -88,7 +89,7 @@ await test("scout quota: scout tool set is locating-only (no edit/write/bash) an
 	for (const forbidden of ["edit", "write", "apply_patch", "bash", "agent"]) {
 		assert.equal(PARENT_SCOUT_TOOLS.includes(forbidden), false, `${forbidden} must not be a scout tool`);
 	}
-	assert.equal(PARENT_SCOUT_READ_LIMIT, 120, "light scouting skims a file, it does not read it whole");
+	assert.equal(PARENT_SCOUT_READ_LIMIT, 240, "light scouting is bounded but can locate a complete symbol");
 });
 
 await test("build/test commands are recognised as delegated work; locating probes are not", () => {
@@ -124,7 +125,10 @@ await test("buildPolicy: three-tier rule names the quota, forbids builds, demand
 	assert.ok(/up to 3 light locating probes per turn/.test(policy), "quota number must be dynamic");
 	assert.ok(/read with a small line limit, grep, find, ls/.test(policy));
 	assert.ok(/FORBIDDEN: deep line-by-line code reading, running builds\/tests\/suites/.test(policy));
-	assert.ok(/register 3-10 disjoint file-scoped tasks and dispatch them in parallel instead of trickling/.test(policy));
+	// Phase 1 routes by actual parallel value, not an arbitrary mandatory worker count.
+	assert.ok(/FULL TEAMS — >=3 genuinely independent parallel slices/.test(policy));
+	assert.ok(/dispatch every genuinely independent ready slice/.test(policy));
+	assert.ok(/never invent a minimum worker count/.test(policy));
 	assert.equal(/never investigate codebases/.test(policy), false, "the old blanket ban must be gone");
 	const disabled = buildPolicy("standard", cfgWith({ parentScoutQuota: 0 }));
 	assert.ok(/up to unlimited light locating probes/.test(disabled), "quota 0 reads as unlimited");
@@ -306,7 +310,7 @@ await test("uncoveredRequests: only user requests with no non-terminal owning ta
 await test("phase-B wiring ships in the default config file", async () => {
 	const { readFileSync } = await import("node:fs");
 	const shipped = JSON.parse(readFileSync(new URL("../config/team.default.json", import.meta.url), "utf8"));
-	assert.equal(shipped.parentScoutQuota, 3, "config/team.default.json must ship parentScoutQuota");
+	assert.equal(shipped.parentScoutQuota, 6, "config/team.default.json must ship parentScoutQuota");
 });
 
 await test("addTasks with autoSplit: true automatically splits a coarse task into parallel parts + integration task", () => {

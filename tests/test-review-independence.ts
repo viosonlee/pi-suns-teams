@@ -17,7 +17,7 @@ import { parseReviewReport, buildReviewerPrompt } from '../team-review.ts';
 import { collectEvidenceRefs, verifyEvidenceRefs, hasCheckableEvidence } from '../team-review-evidence.ts';
 import {
 	newLedger, addRequest, addTasks, createReviewerTask, recordReview, deliveryVersionOf,
-	hasValidReview, ledgerPrompt, readyTasks, publishTasks, type WorkLedger,
+	hasValidReview, ledgerPrompt, readyTasks, publishTasks, updateTask, type WorkLedger,
 } from '../team-ledger.ts';
 import { defaultConfig, mergeConfig, parentWriteBlocked, artefactFingerprint, PARENT_WRITE_TOOLS } from '../extensions/team.ts';
 
@@ -290,10 +290,11 @@ test('a real on-disk defect must be caught before downstream unlocks', () => {
 		defects: parsed.defects, nextActions: parsed.nextActions, raw: report, parsed: true, reasons: parsed.reasons,
 		deliveryVersion: deliveryVersionOf(worker), evidenceAudit: audit, createdAt: new Date().toISOString(),
 	}, { deliveryVersion: deliveryVersionOf(worker), fingerprint: rev.reviewFingerprint });
-	assert.equal(rework.workerTask.status, 'ready');
+	assert.equal(rework.workerTask.status, 'blocked', 'first default REWORK now requires Williams arbitration');
 	assert.ok(!readyTasks(board).some(t => t.id === 'W-2'), 'downstream stays locked while rework is pending');
+	updateTask(board, { id: worker.id, status: 'ready', evidence: ['Williams inspected the concrete sum.ts validation defect'], reason: 'Authorize one targeted repair after the hard brake' });
 
-	// The worker fixes the defect; a fresh review round is opened for the new delivery.
+	// The authorized worker fixes the defect; a fresh review opens for the new delivery.
 	writeFileSync(join(root, 'src', 'sum.ts'), [
 		'export const sum = (xs: number[]) => {',
 		'\tfor (const x of xs) if (typeof x !== "number" || Number.isNaN(x)) throw new TypeError("non-numeric input");',

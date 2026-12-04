@@ -262,13 +262,15 @@ try {
 		const f = setup();
 		for (const policy of [buildPolicy("economy", defaultConfig()), buildPolicy("strict", defaultConfig()), buildTaskContract(f.task.id, f.task), ledgerPrompt(f.board)]) {
 			assert.match(policy, /Booker.*bounded local technical decisions/i);
-			assert.match(policy, /CP retains global architecture, user-scope changes/i);
+			// The parent owns architecture/user scope; CP only reviews and advises.
+			assert.match(policy, /Williams.*global architecture/i);
+			assert.doesNotMatch(policy, /CP retains global architecture, user-scope changes/i);
 			assert.match(policy, /reviewTier:none/);
 			assert.match(policy, /ALL[^.]*objective assertions/);
 			assert.doesNotMatch(policy, /every non-deterministic code\/implementation deliverable is reviewed/);
 		}
 		const contract = buildTaskContract(f.task.id, f.task);
-		assert.match(contract, /exempt delivery stays reported and the main CP accepts it/i);
+		assert.match(contract, /exempt delivery stays reported and Head Coach Williams accepts it/i);
 		assert.match(contract, /WORKTREE_NOT_USED/);
 		assert.doesNotMatch(contract, /git worktree remove/);
 	});

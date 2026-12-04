@@ -109,7 +109,14 @@ try {
 		const note = h.messages.find((m) => m.message.details?.sessionId === sessionId)!;
 		assert.equal(note.options.triggerTurn, true, "idle parent is woken");
 		assert.equal(note.options.deliverAs, "followUp", "busy parent gets it after the current turn");
-		assert.match(note.message.content, /Implemented\. Evidence: exit 0\./);
+		// Phase 1 sends a compact receipt, not the complete worker report into followUp context.
+		assert.match(note.message.content, /\[TASK REPORTED\]/);
+		assert.ok(note.message.content.length <= 1200);
+		assert.doesNotMatch(note.message.content, /Implemented\. Evidence: exit 0\./);
+		const fullReportPath = note.message.content.match(/Full report artifact: ([^\n]+)/)?.[1];
+		assert.ok(fullReportPath, "compact notification retains the complete artifact pointer");
+		const { readFileSync } = await import("node:fs");
+		assert.match(readFileSync(fullReportPath, "utf8"), /Implemented\. Evidence: exit 0\./);
 		await until(() => h.task("W-a")?.status !== "running", "W-a leaves running");
 		assert.ok(["reported", "reviewing", "done"].includes(h.task("W-a").status), `W-a status ${h.task("W-a").status}`);
 	});

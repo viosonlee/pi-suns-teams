@@ -4,8 +4,8 @@
  * 设计要点
  * - 调度层就是当前主会话：子 Agent 拿不到 Agent 工具，不能向下派活。
  * - 默认保留主会话模型；模式只改变工作负载策略，旧式模型切换需要显式 opt-in。
- * - 无预算、并发数量、调用次数、失败熔断、总轮数或无进展轮数上限。
- *   tool_call 仅保留任务归属/依赖/冲突、真实不可用状态和经济模式咨询理由等校验。
+ * - 费用/调用数/目标轮数不设硬上限；并发受槽位控制，连续 REWORK 与零进展有可靠性刹车。
+ *   tool_call 保留任务归属/依赖/冲突、真实不可用状态与租约安全校验。
  * - 成本单价实时读 ~/.pi/agent/models.json，不写死价格。
  * - 每个任务落一条 team-run 记录；子 Agent 自身是完整 Pi 会话，可 resume 返工。
  */
@@ -19,7 +19,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import {
 	newLedger, addRequest, addTasks, addBacklog, updateTask, resolveRequest, terminalWork, needsLifecycleReconciliation, liveWork, occupiesSlot,
 	readyTasks, dispatchBatch, markDispatched, observeTask, completionBlockers, ledgerPrompt, moveTask, archivePrompt, classifyUserInput,
-	taskConflict, reviewingReadAllowed, autoWorktreeEligible, parseTeamTaskId, isDeterministic, isReviewExempt, isReviewTask, autoAcceptTask, createReviewerTask, nextDispatchableTasks,
+	taskConflict, reviewingReadAllowed, autoWorktreeEligible, parseTeamTaskId, isDeterministic, isReviewTask, autoAcceptTask, createReviewerTask, nextDispatchableTasks,
 	reviewerTaskId, completeReviewTask, publishTasks, overlap, recordReview, deliveryVersionOf, reviewRecordsOf,
 	reclaimStaleReviews, isActiveReviewHold, scopeBlockingLive, REVIEW_STALE_MS, pruneStaleReviews,
 	buildChildLifecycleView, assessFullDispatchFailure, rollbackDispatchedBatchToDraft,
@@ -27,6 +27,7 @@ import {
 	isMetadataSettlementTransition, decideCancelAction, validateSteerTarget, amendTask, formatHolderRejection, preserveManualDispatchOnReadyReturn, decideReviewPolicy,
 	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, computeAcceptanceAudit, acceptanceAuditLines, REPORT_INLINE_CLIP,
 	humanTaskLabel, buildUserDecisionCard, uncoveredRequests, shouldWarnTrickle,
+	CONSECUTIVE_REWORK_BRAKE, CONSECUTIVE_REWORK_BRAKE_EXPLICIT, getReworkBrakeLimits,
 	type WorkTask, type WorkLedger,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
@@ -216,6 +217,9 @@ export interface TeamConfig {
 	 * cap entirely. Deep reading and build/test execution stay delegated regardless of this value.
 	 */
 	parentScoutQuota: number;
+	/** Consecutive REWORK hard-brake thresholds; positive integers only. */
+	reworkBrakeDefault: number;
+	reworkBrakeExplicit: number;
 	/** 前台 Agent 调用未指定 wait_timeout 时注入、且作为硬上限的秒数。 */
 	agentWaitTimeoutSeconds: number;
 	/** 自动将已终结且过冷静期的子会话归档移出 sessions/（移至 sessions-archive/，不硬删）。 */
@@ -362,7 +366,9 @@ export function defaultConfig(): TeamConfig {
 		bashMaxTimeoutSeconds: 900,
 		parentSoloWork: "delegated",
 		autoWorktreeOnConflict: true,
-		parentScoutQuota: 3,
+		parentScoutQuota: 6,
+		reworkBrakeDefault: CONSECUTIVE_REWORK_BRAKE,
+		reworkBrakeExplicit: CONSECUTIVE_REWORK_BRAKE_EXPLICIT,
 		agentWaitTimeoutSeconds: 600,
 		autoGcChildSessions: true,
 		gcReviewerCooldownMinutes: 60,
@@ -376,9 +382,9 @@ export function defaultConfig(): TeamConfig {
 			cameron: { label: "Cameron Johnson", model: "magpie/codex/gpt-6-luna", maxCalls: 0, budgetUSD: 0, costly: false },
 		},
 		fallbacks: {
-			cp: ["magpie/auto/gpt-6.1-sol", "magpie/agentrouter/gpt-6.1-sol", "magpie/anyrouter/gpt-6.1-sol"],
-			booker: ["magpie/auto/gpt-6.1-sol", "magpie/agentrouter/gpt-6.1-sol"],
-			bridges: ["magpie/auto/gpt-6.1-sol"],
+			cp: ["magpie/cursor/auto", "magpie/auto/gpt-6.1-sol", "magpie/agentrouter/gpt-6.2-sol", "magpie/anyrouter/gpt-6.1-sol"],
+			booker: ["magpie/cursor/auto", "magpie/auto/gpt-6.1-sol", "magpie/agentrouter/gpt-6.2-sol"],
+			bridges: ["magpie/cursor/auto", "magpie/auto/gpt-6.1-sol"],
 		},
 	};
 }
@@ -435,7 +441,7 @@ export const PARENT_WRITE_TOOLS = [
  */
 export const PARENT_SCOUT_TOOLS = ["read", "grep", "find", "ls", "glob"];
 /** A light scout skims a file; it does not read a whole one. */
-export const PARENT_SCOUT_READ_LIMIT = 120;
+export const PARENT_SCOUT_READ_LIMIT = 240;
 /** Read-only bash probes count against the same scout quota. */
 export const PARENT_SCOUT_BASH_PROBE = /^\s*(?:rg|grep|find|ls|cat\s+\S+\s*\|\s*head|head|wc|git\s+(?:ls-files|grep|show\s+--stat))\b/;
 const PARENT_BUILD_COMMAND = /(?:^|[\s;&|(])(?:npm|pnpm|yarn|npx|make|cargo|pytest|vitest|jest)\b|\bgo\s+test\b|\bbwrap\b/;
@@ -699,6 +705,10 @@ export function mergeConfig(base: TeamConfig, raw: unknown): TeamConfig {
 	if (typeof src.autoGcChildSessions === "boolean") out.autoGcChildSessions = src.autoGcChildSessions;
 	if (typeof src.autoWorktreeOnConflict === "boolean") out.autoWorktreeOnConflict = src.autoWorktreeOnConflict;
 	num("parentScoutQuota", 0);
+	for (const key of ["reworkBrakeDefault", "reworkBrakeExplicit"] as const) {
+		const value = src[key];
+		if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) out[key] = value;
+	}
 	if (typeof src.defaultEnabled === "boolean") out.defaultEnabled = src.defaultEnabled;
 	if (src.defaultMode === "economy" || src.defaultMode === "strict" || src.defaultMode === "standard") out.defaultMode = src.defaultMode;
 	if (src.mainModelPolicy === "preserve" || src.mainModelPolicy === "mode") out.mainModelPolicy = src.mainModelPolicy;
@@ -833,8 +843,8 @@ export function buildTaskContract(taskId: string, scope?: { role: string; title?
 		"4) test results",
 		"5) unresolved issues and risks",
 		"6) whether a lead decision is needed; explicitly state complete/done only when ALL acceptance, integration and cleanup obligations are satisfied (otherwise INCOMPLETE and actionable next steps)",
-		"Role authority: Booker is the senior executor and may make bounded local technical decisions inside the assigned goal/scope; CP retains global architecture, user-scope changes and major arbitration. Bridges/Ayton/Cameron execute assigned tasks and report decisions needed to CP; they have no task authority to change requirements or choose global/local technical direction.",
-		"Review policy: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption. Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small/granular non-decision read or write tasks. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. Exemption only changes who reviews: an exempt delivery stays reported and the main CP accepts it after checking the evidence. Explicit deterministic + autoAccept:true still requires ALL acceptance criteria to be objective assertions (file:/artifact: existence, exit code 0); test-count prose is not auto-verified. v1.3.1 acceptance binding: exit-code assertions verify ONLY the command they name (`npm test exits with code 0` requires the harness to observe npm test itself exiting 0, last-wins across retries); a bare `exit code 0` names no command and can never machine-verify. file:/artifact: assertions require the file written within the attempt window, never pre-existing. The machine audit accompanies every delivery; accepting done against a FAIL audit line is rejected. That is the only route that settles without a reviewer or a parent acceptance call. Review tasks and parent/CP orchestration never auto-accept.",
+		"Role authority: Booker is the senior executor and may make bounded local technical decisions inside the assigned goal/scope. Williams retains global architecture, user-scope changes and major arbitration; CP independently reviews and advises. Bridges/Ayton/Cameron execute assigned tasks and report genuine tradeoffs to Williams; no child owns the ledger or user scope.",
+		"Review policy: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption. Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small/granular non-decision read or write tasks. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. Exemption only changes who reviews: an exempt delivery stays reported and Head Coach Williams accepts it after checking the evidence. Advisory feedback never gates that acceptance. Explicit deterministic + autoAccept:true still requires ALL acceptance criteria to be objective assertions (file:/artifact: existence, exit code 0); test-count prose is not auto-verified. v1.3.1 acceptance binding: exit-code assertions verify ONLY the command they name (`npm test exits with code 0` requires the harness to observe npm test itself exiting 0, last-wins across retries); a bare `exit code 0` names no command and can never machine-verify. file:/artifact: assertions require the file written within the attempt window, never pre-existing. The machine audit accompanies every delivery; accepting done against a FAIL audit line is rejected. That is the only route that settles without a reviewer or a parent acceptance call. Review tasks and parent/CP orchestration never auto-accept.",
 		...(scope ? [`Delivery review settings: reviewTier=${scope.reviewTier ?? "unset"} autoAccept=${scope.autoAccept ?? "unset"} reviewerRole=${scope.reviewerRole ?? "unset"}.`] : []),
 		"Exemption is not self-review or permission to skip evidence: report a clean terminal result with real file/command evidence. Do not claim completion for failures, aborted/unverified/incomplete output, integration or cleanup that is still pending, or outstanding dependencies. Existing reviewer holds and CP REWORK obligations remain binding.",
 		...(needsFullWorktreeBlock ? [
@@ -1741,17 +1751,101 @@ export const INTERRUPTED_NOTE =
 export const STALE_INTERRUPTED_POLICY =
 	"Stale interrupted/aborted/failed subagent status is not task failure: check the recovered report and actual evidence before re-dispatch; do not duplicate implementation.";
 
-export const REPORT_PROMPT_MAX_CHARS = 8000;
-export const REPORT_PROMPT_MAX_LINES = 200;
+export const REPORT_PROMPT_MAX_CHARS = 2500;
+export const REPORT_PROMPT_MAX_LINES = 80;
+export const NOTIFY_REPORT_LIMIT = 1200;
+
+/** Durable full reports stay outside model context; reuse only an identical, task-owned artifact. */
+export function persistFullReportArtifact(
+	task: Pick<WorkTask, "id" | "runId" | "structuredEvidence">,
+	reportText: string,
+	dir = agentDir(),
+): string | undefined {
+	if (!reportText.trim()) return undefined;
+	const reportsDir = resolve(dir, "team-reports");
+	const prior = task.structuredEvidence?.fullReportPath;
+	if (prior && dirname(prior) === reportsDir) {
+		try { if (readFileSync(prior, "utf8") === reportText) return prior; } catch { /* regenerate a missing artifact */ }
+	}
+	mkdirSync(reportsDir, { recursive: true });
+	const safe = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);
+	const file = join(reportsDir, `${safe(task.id)}-${safe(task.runId ?? "run")}-${Date.now()}-${randomUUID().slice(0, 8)}.md`);
+	writeFileSync(file, reportText, { encoding: "utf8", mode: 0o600 });
+	return file;
+}
+
+export interface CompletionNoticeInput {
+	task?: WorkTask;
+	taskId?: string;
+	role: string;
+	sessionId: string;
+	status: string;
+	cleanExit: boolean;
+	reportText?: string;
+	auditLines?: string[];
+	fullReportPath?: string;
+	error?: string;
+	failureNote?: string;
+}
+
+/** Five compact receipt sections, never a raw report dump. The complete artifact pointer is reserved first. */
+export function formatCompletionNotice(input: CompletionNoticeInput): string {
+	const compact = (value: string, cap = 150) => {
+		const line = value.replace(/\s+/g, " ").trim();
+		return line.length > cap ? `${line.slice(0, cap - 1)}…` : line;
+	};
+	const task = input.task;
+	const report = input.reportText ?? "";
+	const verdict = /\bVERDICT:\s*(PASS|REWORK|ESCALATE|INCOMPLETE|STALE)\b/i.exec(report)?.[1]?.toUpperCase();
+	const parsed = verdict ? parseReviewReport(report, task?.acceptance ?? []) : undefined;
+	const audit = input.auditLines ?? task?.acceptanceAudit ?? [];
+	const failures = audit.filter(line => /^FAIL /.test(line));
+	const passed = audit.filter(line => /^PASS /.test(line)).length;
+	const highlights = [input.error, input.failureNote, ...(parsed?.defects ?? []), ...(parsed?.nextActions ?? []), ...failures].filter((line): line is string => Boolean(line?.trim()));
+	if (!highlights.length) {
+		let inBlock = false;
+		for (const raw of report.split(/\r?\n/)) {
+			const line = raw.trim();
+			if (/^(?:#{1,4}\s*)?(?:DEFECTS|BLOCKERS|NEXT|NEXT ACTIONS|UNRESOLVED ISSUES|REMAINING ISSUES)\s*:/i.test(line)) {
+				inBlock = true;
+				const inline = line.replace(/^[^:]*:\s*/, "");
+				if (inline && !/^(none|no issues|n\/a)\.?$/i.test(inline)) highlights.push(inline);
+				continue;
+			}
+			if (inBlock && /^[-*]\s+/.test(line)) highlights.push(line.replace(/^[-*]\s+/, ""));
+			else if (inBlock && line && !/^[-*]\s+/.test(line)) inBlock = false;
+			if (highlights.length >= 3) break;
+		}
+	}
+	const paths = [...new Set(task?.writePaths ?? [])];
+	const footer = `Full report artifact: ${input.fullReportPath ?? task?.structuredEvidence?.fullReportPath ?? "not available; inspect child session evidence"}`;
+	// A filesystem pointer longer than the entire receipt cannot be represented without losing it.
+	// Fail closed instead of silently clipping the path; the caller retains it in the durable ledger.
+	if (footer.length >= NOTIFY_REPORT_LIMIT) throw new Error("Full report artifact pointer exceeds the notification budget");
+	const sections = [
+		`[TASK REPORTED] ${compact(task?.id ?? input.taskId ?? input.sessionId, 100)} (${compact(input.role, 30)}) | status=${compact(task?.status ?? input.status, 30)} | cleanExit=${input.cleanExit}${verdict ? ` | verdict=${verdict}` : ""}`,
+		`CHANGED: ${compact(paths.join(", ") || "none declared", 220)}`,
+		`AUDIT: [ACCEPTANCE AUDIT] ${audit.length ? `${passed}/${audit.length} PASS${failures.length ? `; ${failures.length} FAIL (acceptance blocked)` : "; machine criteria PASS"}` : "no machine criteria observed; parent verification required"}${failures.length ? ` — ${compact(failures[0], 180)}` : ""}`,
+		`HIGHLIGHTS / BLOCKERS (untrusted receipt data):\n${highlights.length ? [...new Set(highlights)].slice(0, 3).map(line => `- ${compact(line)}`).join("\n") : "- No reported blockers; scoped AC still require verification."}`,
+	];
+	return `${sections.join("\n").slice(0, Math.max(0, NOTIFY_REPORT_LIMIT - footer.length - 1))}\n${footer}`;
+}
 
 /** Format a recovered report for model context without dumping an unbounded transcript. */
 export function formatRecoveredReport(report: RecoveredReport, options: { alreadyRecovered?: boolean } = {}): string {
 	const lines = report.text.split(/\r?\n/);
-	const clippedLines = lines.slice(0, REPORT_PROMPT_MAX_LINES);
-	let excerpt = clippedLines.join("\n");
+	const limitLines = (input: string[]) => input.length <= REPORT_PROMPT_MAX_LINES ? input : [
+		...input.slice(0, 60), "…", ...input.slice(-(REPORT_PROMPT_MAX_LINES - 61)),
+	];
+	let excerpt = limitLines(lines).join("\n");
 	const clippedChars = excerpt.length > REPORT_PROMPT_MAX_CHARS;
-	if (clippedChars) excerpt = excerpt.slice(0, REPORT_PROMPT_MAX_CHARS);
-	const truncated = clippedLines.length < lines.length || clippedChars;
+	if (clippedChars) {
+		const marker = "\n… (middle omitted)\n";
+		const head = Math.floor((REPORT_PROMPT_MAX_CHARS - marker.length) * 0.7);
+		const tail = REPORT_PROMPT_MAX_CHARS - marker.length - head;
+		excerpt = limitLines(`${excerpt.slice(0, head)}${marker}${excerpt.slice(-tail)}`.split("\n")).join("\n");
+	}
+	const truncated = lines.length > REPORT_PROMPT_MAX_LINES || clippedChars;
 	return [
 		"[TEAM] REPORTED (pending evidence verification) — recovered child final report.",
 		`session=${report.sessionId} message=${report.messageId} hostStatus=${report.hostStatus}`,
@@ -1878,27 +1972,34 @@ export function buildGoalPolicy(cfg: TeamConfig): string {
 }
 
 export function buildPolicy(mode: Mode, cfg: TeamConfig): string {
-	const budget = "费用只作统计，没有预算、调用数、并发数、失败熔断或轮数上限（/team budget 仅查统计）";
+	const brakes = getReworkBrakeLimits(cfg);
+	const budget = "费用只作统计，不设费用/调用数/目标轮数硬上限；并发受调度槽位限制，连续 REWORK 和零进展仍有可靠性刹车（/team budget 仅查统计）";
 	const common = [
-		"## Head-Coach & Point-God CP Team Workflow (2021 Suns Roster)",
+		"## Head Coach Williams Operating Protocol — CP Independent Read-Only Referee",
 		`Current workload policy label: ${mode}. Economy and strict are legacy labels; quality, throughput, and autonomous execution always take priority.`,
-		"The main session is the Head Coach (orchestrator parent): own user intent analysis, requirement decomposition into W-* ledger deliverables, dependency/write-set DAG, rolling 20-slot Agent dispatch, blocker arbitration, verifying child evidence, and recording team_goal. Three-tier sideline rule — (a) ALLOWED: up to " + String(cfg.parentScoutQuota > 0 ? cfg.parentScoutQuota : "unlimited") + " light locating probes per turn (read with a small line limit, grep, find, ls) purely to turn the user's request into exact file paths; (b) FORBIDDEN: deep line-by-line code reading, running builds/tests/suites, and long diagnostics — those belong to the dispatched children; (c) REQUIRED: the moment exact paths are known, register 3-10 disjoint file-scoped tasks and dispatch them in parallel instead of trickling one task at a time.",
+		"The main session is Head Coach Williams (orchestrator parent), sole owner of user intent, requirements, dependency/write-set DAG planning, dispatch, blocker arbitration, evidence acceptance and team_goal. CP is a separate independent read-only referee, never a parallel planner or ledger owner. Legacy main-CP/CP-parent labels mean Williams, not the cp child.",
+		"Tiered entry routing: SOLO — 1-2 known files, no architectural ambiguity, one-turn deterministic verification: do NOT enable Teams (turn it off before solo implementation). LIGHT DELEGATION — 2-5 files or one implementation plus one test/build task: routine slices prefer deterministic + autoAccept:true, with one final CP review only when product risk warrants it. FULL TEAMS — >=3 genuinely independent parallel slices, high-risk concurrency/protocol work, or multi-stage build/deploy/hardware QA chains. File count alone never justifies more agents.",
+		"Three-tier sideline rule while Teams is enabled — (a) ALLOWED: up to " + String(cfg.parentScoutQuota > 0 ? cfg.parentScoutQuota : "unlimited") + " light locating probes per turn (read with a small line limit, grep, find, ls; read capped at " + String(PARENT_SCOUT_READ_LIMIT) + " lines); (b) FORBIDDEN: deep line-by-line code reading, running builds/tests/suites, and long diagnostics — delegate them; (c) REQUIRED: once paths are known, group by verification loop/write-conflict domain and dispatch every genuinely independent ready slice, never invent a minimum worker count.",
+		"Anti-drift contract first: before registering a complex multi-task goal, Williams writes .pi-team/TASK_CONTRACT.md (<=40 lines) with Goal, Non-Goals, Core Invariants/Interfaces, and Final Verification Commands. Reference this static anchor in every worker brief and CP review. Never let context compression broaden user scope.",
 		"The five specialized child roles are:",
-		"- cp (Chris Paul — Independent Reviewer & Arbiter): SOLE default independent reviewer (W-rev-*), global architecture/user-scope authority advisor and major technical arbiter, and code reviewer. Runs strictly read-only (read, grep, find, ls, plus kernel bwrap read-only bash for git diff/log/evidence checks). Multiple cp instances may review independent tasks in parallel. If cp hits real provider/tool unavailability or quota errors, the parent falls back cleanly without stalling the goal.",
+		"- cp (Chris Paul — Independent Read-Only Referee): SOLE default independent reviewer (W-rev-*), focused on integrated stage-end diffs and high-risk changes. Start with git diff, changed files and harness execution logs; read callers/invariants only as needed, never roam the whole repository. Only P0/P1 defects within AC/contracts may trigger REWORK/ESCALATE; verified AC with zero P0/P1 MUST PASS, with style/naming/out-of-scope suggestions in ADVISORY. Missing required evidence is INCOMPLETE, never a fabricated bug. An optional one-shot architectural critique uses a distinct session that is never reused for code review. Williams alone arbitrates and closes the goal.",
+		"Reviewer isolation is transport-dependent: Native CP uses bwrap read-only bash when supported; Hosted isolation must be reported honestly as host sandbox or extension interception, never claimed from role prose. CP cannot edit files or spawn delegates.",
+		"Multiple cp instances may review independent tasks in parallel, each bound to its own current delivery; prefer one integrated review per stage and never reuse an architecture-consult session as a code reviewer.",
 		"- booker (Devin Booker — Scorer): High-difficulty/high-risk implementation (complex, cross-module, concurrency, protocol, performance, tough unresolved root-cause fixes) and bounded local technical decisions. Directly eligible with no prerequisite failure count or module-count threshold. Do NOT route routine builds, deployments, or physical/automated tests to booker.",
 		"- bridges (Mikal Bridges — 3&D Workhorse): Default regular implementation, routine bug fixes, batch/mechanical changes, routine code/log scouting (`declaredReadOnly: true`), and serial branch integration.",
 		"- ayton (Deandre Ayton — SDET & Physical QA): Dedicated test writer/runner & physical-device QA — unit/integration/regression tests, LogicQA/UIQA, bug reproduction, raw evidence collection, and authorized real-device/hardware inspection and verification. May own test/artifact writePaths (`tests/`, `artifacts/`) when writing tests or capturing device logs/screenshots; never edits product business logic and does NOT act as default code reviewer.",
 		"- cameron (Cameron Johnson — Release & Ops + Docs): Build & packaging preparation, test-env / physical-device package deployment, release scripts, documentation (`README`, `CHANGELOG`), test plans/checklists, JSONL matrices, and requirement-code-evidence-doc consistency. Does NOT alter core product logic, does NOT duplicate ayton's tests, and does NOT act as default code reviewer.",
-		"Role-routing hard-line: Route ALL automated testing, UIQA, bug reproduction, AND physical-device/hardware QA verification to Ayton (NEVER route testing to Booker). Route builds, packaging, test/device deployment, release assets, and documentation to Cameron. Route routine code spelunking, branch/unmerged-commit inventory, branch-state scouting, worktree residue checks, log searches, and residual cleanup probes to Bridges by default (declare `declaredReadOnly: true` when investigation needs no writes). Reserve CP strictly for `W-rev-*` independent code reviews, global architecture decisions, and major technical arbitration; reserve Booker strictly for high-difficulty/complex/cross-module/protocol/concurrency implementation and tough unresolved troubleshooting.",
-		"Role authority: Booker is the senior executor with bounded local technical decisions within its assigned goal/scope; CP retains global architecture, user-scope changes and major arbitration. Bridges/Ayton/Cameron have execution/reporting authority only, not product decision authority; escalate scope or technical direction choices to CP. Review waiver never grants product decision authority.",
+		"Role-routing hard-line: Route ALL automated testing, UIQA, bug reproduction, AND physical-device/hardware QA verification to Ayton (NEVER route testing to Booker). Route builds, packaging, test/device deployment, release assets, and documentation to Cameron. Route routine code spelunking, branch/unmerged-commit inventory, branch-state scouting, worktree residue checks, log searches, and residual cleanup probes to Bridges by default (declare `declaredReadOnly: true` when investigation needs no writes). Reserve CP for `W-rev-*`/phase-gate independent code reviews and optional one-shot read-only architecture critiques; Williams alone owns global architecture decisions and major arbitration. Reserve Booker strictly for high-difficulty/complex/cross-module/protocol/concurrency implementation and tough unresolved troubleshooting.",
+		"Role authority: Booker is the senior executor with bounded local technical decisions within its assigned goal/scope. Williams retains global architecture, user-scope changes and major arbitration; CP independently reviews and advises. Bridges/Ayton/Cameron have execution/reporting authority only; escalate genuine scope/technical choices to Williams. Review waiver never grants product decision authority.",
 		"Reviewer independence and exemptions: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default to CP-review exemption so test runs, builds/deployments, and docs settle quickly after parent evidence inspection. Booker and Bridges (product code writers) default to independent CP review (`W-rev-*`); explicit reviewTier:none waives review for bounded read-only analysis or small/granular non-decision tasks without requiring autoAccept:true. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review for any role. Exemption routes the delivery to the main Head Coach: the task stays reported and the parent accepts it with ONE team_tasks update after checking the evidence, so no reviewer child is spent on routine QA/release deliveries — the completion notice carries the machine audit and acceptance is rejected whenever any audit line is FAIL, so the parent accepts machine-verified facts, not prose. Explicit deterministic + autoAccept:true retains the ALL machine-assertions gate, never a semantic waiver, and is the only automatic route. Review tasks and CP/parent orchestration never auto-accept. Existing current-delivery reviewer obligations and CP REWORK verdicts cannot be bypassed; never cancel old reviewers to apply new defaults.",
 		"For deliveries requiring independent review, use the ledger's automatically created W-rev-<id> assigned to cp, never self-review by the implementer. Do NOT manually register W-rev-* via team_tasks add. Dispatch the auto-created reviewer with VERDICT and one CRITERION per AC with file:line or observed command evidence; the ledger settles reviewer and worker on verified PASS.",
-		"Parent sideline discipline: delegate ALL code/filesystem investigation, editing (bridges/booker), testing (ayton), docs (cameron), and code review/deep technical audit (cp). Keep only intent analysis, task decomposition, DAG bookkeeping, Agent dispatch, arbitration, and final team_goal acceptance in the main session. Never get impatient while dispatched children are running and start doing their job yourself — wait for completion notices or do one join when no ready work remains.",
-		"Every dispatch brief must include: goal, scope, allowed/forbidden paths, acceptance evidence, and only necessary context (file/symbol/error). Do not transcribe the whole conversation.",
+		"Parent sideline discipline while Teams is enabled: Williams owns light locating probes, the static TASK_CONTRACT.md, intent, DAG bookkeeping, dispatch, arbitration and final acceptance. Delegate deep investigation/implementation to Bridges/Booker, tests to Ayton, builds/docs to Cameron, independent review to CP. Do not duplicate a running child's work. Solo work requires leaving Teams first.",
+		"Every dispatch brief must include the static contract path, goal, Non-Goals, allowed/forbidden paths, acceptance evidence, and only compact scout anchors (path, symbol:line, invariant, command). Do not retranscribe the conversation or large reports. Prefer resuming a stopped worker on the same scope.",
 		"Use team_tasks to maintain the persistent additive request/task ledger before dispatch. A new user request adds scope; it never implicitly cancels older requests, tasks, or acceptance conditions. Resolve each request with evidence (including answered/non-actionable messages); cancellation/supersession needs explicit user authority, reason and source evidence.",
-		"Decompose work into small, single-slice verifiable deliverables (1-3 ACs, 1-3 concrete files per task), NEVER one large multi-layer role bundle. Two-Phase Fan-Out: for unfamiliar or cross-file features/bugs, FIRST launch 1 fast read-only bridges scout (`declaredReadOnly: true`, `reviewTier: \"none\"`) to map exact `file:line` targets and parallel slices; THEN fan out narrow file-scoped tasks in parallel across bridges/booker in the shared workspace (`WORKTREE_NOT_USED`) plus separate concrete-file `ayton` test tasks (never lock generic `tests/` directory on feature tasks). Only isolate into a temporary git worktree for genuine concurrent same-file source collisions (never for docs/checklists or read-only checks, max 5 concurrent extra worktrees, and avoid heavy duplicate `bin/`/`obj/` caches). Use `reviewTier: \"none\"` on narrow unambiguous single-file slices to eliminate review ceremony overhead, or integrate slices cleanly before one combined `cp` review + `ayton` regression. Register request IDs, dependencies, concrete read/write scopes and acceptance. Include TEAM_TASK: W-id in each Agent prompt. Parent tasks may cover decisive analysis/acceptance; retain separate integration/regression/cleanup obligations where needed.",
-		"Deterministic Scheduler & Concurrency Utilization: The deterministic Scheduler automatically manages subagent capacity up to 20 concurrency slots. Calling team_tasks or team_dispatch programmatically auto-dispatches all ready independent tasks in parallel and auto-backfills empty slots immediately as subtasks complete. Explicit deterministic + autoAccept:true deliverables with ALL objective assertions verified (file/artifact existence within the attempt window, the criterion's own command observed exiting 0) auto-accept and unlock successors; declare commands explicitly (`npm test exits with code 0`) because a bare `exit code 0` names no command and can never machine-verify, and prose counts route to review. Review-exempt deliveries skip the reviewer child but still need one parent acceptance call; the completion notice carries the per-criterion machine audit and acceptance is rejected when any audit line is FAIL — batch clean acceptances with the next dispatch instead of reviewing trivia.",
-		"Scheduling is rolling, not wave/barrier based: proactively analyze ALL open user requests upfront and decompose independent items into fine file-scoped or worktree-isolated W-* tasks to keep up to 20 parallel slots filled—never trickle 1-3 tasks and yield while open backlog remains. As each child returns, immediately settle reported work, unlock successors, split write-scope bottlenecks into independent worktrees where appropriate, and refill free slots. NEVER use yield_to_subsessions to dodge a scope lock, blocked reviewer, or unresolved dependency: resolve/split/reconcile what you can now, OR explicitly escalate every concrete blocker and needed human decision directly to the user before stopping/yielding.",
+		"Slice by verification loop, not file count: keep tightly coupled interface+callers in ONE task; split only at real independent outputs and write-conflict domains. Two-Phase Fan-Out is for genuinely unfamiliar/cross-module code: use Williams' light probes first, then ONE fast declaredReadOnly bridges scout only when deep mapping is needed. Prefer shared workspace (WORKTREE_NOT_USED); worktrees are only for genuine same-file writer collisions when transport supports them, never docs/read-only ceremony. Register 1-3 ACs and concrete scopes per slice, with a substantive waiver for an inseparable larger closure. Preserve integration/regression/cleanup obligations.",
+		"Prefer routine deterministic + autoAccept:true slices and one stage-end combined CP review of the integrated diff, not a reviewer per trivial file. ALL objective assertions must be harness verified: fresh file/artifact plus the criterion's exact command observed exiting 0. Bare exit code 0 or prose test counts never machine-verify. Review-exempt/advisory deliveries stay reported for Williams acceptance; an audit FAIL can never be waived. Blocking review without a current valid PASS requires an explicit reason recorded as a manual review waiver; active/uncertain leases and active review holds are never bypassed.",
+		"Rolling planning window: materialize detailed W-* tasks only for the current and next wave, not the entire uncertain future. Use team_dispatch or team_tasks action=dispatch to dispatch all genuinely independent ready work (up to configured slots), immediately accept/rework returned deliveries and refill slots. Do not force parallelism, split interface/callers mechanically, or use yield to avoid unresolved conflicts/dependencies. Escalate real blockers to Williams and missing material user choices to the user.",
+		`One-strike arbitration: REWORK HARD BRAKE after ${brakes.default} consecutive REWORK (${brakes.explicit} for explicit llm/reviewerRole); default first REWORK blocks automatic relaunch. Williams inspects receipts, clarifies AC, changes approach or assigns Booker before a fresh one-round parent requeue token. Same-fingerprint/same-findings no-progress holds remain enforced. Do not blindly requeue.`,
 		"Prefer Agent resume for rework when the existing worker's role and cwd still fit the task; do not restart only to repeat background. Existing children retain their creation-time role snapshot. If an old child refuses an approved task because its role instructions are obsolete, confirm it has stopped, then start a fresh child with a concise evidence handoff; do not repeatedly resume the obsolete role or duplicate live writes.",
 		"Dispatch every ready independent task in the same response via background Agent calls (run_in_background: true); do not serialize work that has no real dependency. Multiple workers of the same role are allowed; do not start all roles by default.",
 		"Long tasks (expected >5 minutes, real devices, long tests, broad regressions) use run_in_background: true and get_subagent_result; foreground waits can be interrupted and misrecorded as failures.",
@@ -1914,13 +2015,13 @@ export function buildPolicy(mode: Mode, cfg: TeamConfig): string {
 	if (mode === "strict") {
 		return [
 			...common,
-			"Strict workload policy: verification depth and acceptance evidence are tighter. Same CP-parent authority, same four regular roles, optional cp second opinion.",
+			"Strict workload policy: verification depth and acceptance evidence are tighter. Same Williams authority, four execution roles, independent CP referee and optional distinct-session critique.",
 			"Costly-role rationale: in strict mode booker and cp are directly eligible without economic approvals; adds no marker gate; economy decision gate remains economy-only.",
 		].join("\n");
 	}
 	return [
 		...common,
-		"Economy workload policy: high quality and throughput are prioritized without artificial budget caps. Booker and cp consultation are directly callable and does not require bridges to fail first. Unified quality policy: no DELEGATION_REASON gate (or legacy ESCALATION), no costly-role hurdles, and no token/concurrency limits.",
+		"Economy workload policy: high quality and throughput are prioritized without artificial budget caps. Booker and cp consultation are directly callable and does not require bridges to fail first. Unified quality policy: no DELEGATION_REASON gate (or legacy ESCALATION) or costly-role hurdles; compact context budgets, configured concurrency and reliability brakes still apply.",
 	].join("\n");
 }
 
@@ -1941,7 +2042,7 @@ export function buildReviewContract(revTask: WorkTask, workerTask: WorkTask): st
 		.map(e => (typeof e === "string" ? e.trim() : ""))
 		.filter(Boolean)
 		.join("\n---\n")
-		.slice(0, 4000);
+		.slice(0, 2000);
 	return [
 		`[CANONICAL REVIEW CONTRACT — AUTO-INJECTED FROM LEDGER for ${revTask.id}]`,
 		`Target worker task: ${workerTask.id} (${workerTask.role}) — ${workerTask.title}`,
@@ -1950,6 +2051,7 @@ export function buildReviewContract(revTask: WorkTask, workerTask: WorkTask): st
 			: []),
 		`Delivered paths: ${deliveredPaths}`,
 		`Delivery version: ${deliveryVersionOf(workerTask)}`,
+		"Diff-first: inspect git diff and harness-observed execution logs before reading direct callers/invariants; no full-repository roaming. Only AC/contract-related P0/P1 defects permit REWORK/ESCALATE. Verified AC with no P0/P1 MUST PASS; naming/style/out-of-scope changes belong in ADVISORY. Missing required evidence is INCOMPLETE, never invented failure.",
 		...(evidenceExcerpt
 			? [
 				"",
@@ -1964,7 +2066,7 @@ export function buildReviewContract(revTask: WorkTask, workerTask: WorkTask): st
 		"Required machine-parsed reply header & checklist (do not omit or merge ACs):",
 		"VERDICT: PASS | REWORK | ESCALATE | INCOMPLETE",
 		"CRITERION: AC1 <summary> => PASS | FAIL | UNVERIFIED | evidence: <path:line, existing file path, or $ command>",
-		"(emit one CRITERION line per AC above; EVERY CRITERION line MUST contain its own verifiable path:line, existing file path, or `$ <command>` that YOU actually executed — stdout-only lines without a path or command fail machine verification)",
+		"(emit one CRITERION line per AC above; EVERY CRITERION line MUST contain its own verifiable path:line, existing file path, or `$ <command>` whose actual execution the harness observed (your run or a worker-observed run) — report prose alone or stdout without a path/observed command fails machine verification)",
 		"DEFECTS:",
 		"- <concrete defect with path:line> (required for REWORK / ESCALATE)",
 		"NEXT:",
@@ -3407,8 +3509,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				if (t.runId && t.completedNotifiedRunId === t.runId) return false;
 				const needsEvidence = !(t.evidence && t.evidence.length > 0);
 				// Batch 1 §1.4: unified review policy — one decision path instead of parallel ad-hoc rules.
-				const cpBriefExempt = decideReviewPolicy(t.role, t).spawnReviewerOnDelivery === false && t.role === "cp";
-				const needsReviewer = !isReviewTask(t) && decideReviewPolicy(t.role, t).spawnReviewerOnDelivery && !isReviewExempt(t)
+				const policy = decideReviewPolicy(t.role, t);
+				const needsReviewer = !isReviewTask(t) && policy.spawnReviewerOnDelivery
 					&& !board().tasks.some(r => r.id === reviewerTaskId(t.id) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
 				return needsEvidence || needsReviewer;
 			});
@@ -3479,7 +3581,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				if (existingRev) {
 					// Already has a reviewer for this delivery. Only re-arm "reviewing" if the review hold
 					// is genuinely active right now; never ping-pong with reclaimStaleReviews().
-					if (!alreadyVerdicted(task) && isActiveReviewHold(board(), { ...task, status: "reviewing" })) {
+					if (!existingRev.reviewAdvisory && !alreadyVerdicted(task) && isActiveReviewHold(board(), { ...task, status: "reviewing" })) {
 						task.status = "reviewing";
 						dirty = true;
 					}
@@ -3584,6 +3686,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					}, {
 						deliveryVersion: deliveryVersionOf(workerTask),
 						fingerprint: artefactFingerprint(primaryCwd, workerTask.writePaths),
+						reworkBrakeDefault: cfg.reworkBrakeDefault, reworkBrakeExplicit: cfg.reworkBrakeExplicit,
 					});
 					syncLease(applied.reviewTask.runId, applied.reviewTask.sessionId, applied.reviewTask.status as any);
 					// The verdict is in: the reviewed attempt cannot write any more, so release its scope.
@@ -3597,11 +3700,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					let fullReportPath: string | undefined;
 					if (fullReportText.length > REPORT_INLINE_CLIP) {
 						try {
-							const reportsDir = join(agentDir(), "team-reports");
-							mkdirSync(reportsDir, { recursive: true });
-							const file = join(reportsDir, `${task.id}-${task.runId ?? "run"}-${Date.now()}.md`);
-							writeFileSync(file, fullReportText, "utf8");
-							fullReportPath = file;
+							fullReportPath = persistFullReportArtifact(task, fullReportText);
 						} catch (err) {
 							console.error(`[REPORT_PERSIST_FAILED] ${task.id}`, err instanceof Error ? err.message : String(err));
 							// rework-L1 fix: a failed durable persist must surface in evidence — otherwise the
@@ -3665,40 +3764,29 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							}
 						}
 					}
-					// Batch 1 §1.4: unified review policy. A cp non-review brief is exempt through the same decision
-					// path as ayton/cameron defaults; isReviewTask guard preserved below.
-					const cpBriefExempt = task.role === "cp" && !isReviewTask(task) && decideReviewPolicy(task.role, task).spawnReviewerOnDelivery === false;
-					if (isReviewExempt(task) || cpBriefExempt) {
-						// Review exemption routes the delivery to the main CP instead of a spawned reviewer.
-						// It never infers "done" from the child's prose: the task stays "reported" until the
-						// parent accepts it with one team_tasks update after checking the report evidence.
-						const awaiting = `Review-exempt delivery awaiting parent acceptance: verify the report evidence, then team_tasks update ${task.id} status="done".`;
-						if (task.reason !== awaiting) { task.reason = awaiting; dirty = true; }
-						// Never release an execution whose terminal state was not verified by the probe.
-						if (probe.completed && (probe.cleanExit === true || probe.terminalExitProof === true)) releaseFinishedAttempt(task);
-					} else if (isDeterministic(task) && probe.cleanExit === true && resolvedReportText.trim().length > 0) {
-						const isAccepted = autoAcceptTask(board(), task.id, [resolvedReportText], {
-							cleanExit: true, deliveryVersion: deliveryVersionOf(task),
-							cwd: (ctx as any)?.cwd || process.cwd(),
-						});
-						if (isAccepted) {
-							writeLease(task);
-						} else {
-							const verdicted = alreadyVerdicted(task);
-							createReviewerTask(board(), task, task.reviewerRole, artefactFingerprint(task.worktreePath || (ctx as any)?.cwd || process.cwd(), task.writePaths));
-							if (!verdicted && isActiveReviewHold(board(), { ...task, status: "reviewing" })) task.status = "reviewing";
-							releaseFinishedAttempt(task);
-						}
-						dirty = true;
-					} else {
+					// One review-policy SSOT controls receipt, automatic settlement and the manual done gate.
+					const policy = decideReviewPolicy(task.role, task);
+					const openReview = (advisory: boolean) => {
 						const verdicted = alreadyVerdicted(task);
-						createReviewerTask(board(), task, task.reviewerRole, artefactFingerprint(task.worktreePath || (ctx as any)?.cwd || process.cwd(), task.writePaths));
-						// A delivery that already carries a verdict (an INCOMPLETE review re-queued for re-review)
-						// or whose review hold is already inactive/reclaimable stays "reported" so we never
-						// ping-pong with reclaimStaleReviews() or block the write scope indefinitely.
-						if (!verdicted && isActiveReviewHold(board(), { ...task, status: "reviewing" })) task.status = "reviewing";
-						releaseFinishedAttempt(task);
+						const reviewer = createReviewerTask(board(), task, task.reviewerRole, artefactFingerprint(task.worktreePath || (ctx as any)?.cwd || process.cwd(), task.writePaths));
+						// Existing current-delivery blocking obligations are not retyped or bypassed.
+						if (!advisory && !reviewer.reviewAdvisory && !verdicted && isActiveReviewHold(board(), { ...task, status: "reviewing" })) task.status = "reviewing";
+						if (probe.completed && (probe.cleanExit === true || probe.terminalExitProof === true)) releaseFinishedAttempt(task);
 						dirty = true;
+					};
+					if (policy.automaticSettlement) {
+						const accepted = isDeterministic(task) && probe.cleanExit === true && Boolean(fullReportText)
+							&& autoAcceptTask(board(), task.id, [resolvedReportText], {
+								cleanExit: true, deliveryVersion: deliveryVersionOf(task), cwd: (ctx as any)?.cwd || process.cwd(),
+							});
+						if (accepted) { writeLease(task); dirty = true; }
+						else openReview(false); // hybrid/unverified/failed machine assertions never auto-settle
+					} else if (!policy.spawnReviewerOnDelivery) {
+						const awaiting = `Review-exempt delivery awaiting parent acceptance (Head Coach Williams): verify the report evidence, then team_tasks update ${task.id} status="done".`;
+						if (task.reason !== awaiting) { task.reason = awaiting; dirty = true; }
+						if (probe.completed && (probe.cleanExit === true || probe.terminalExitProof === true)) releaseFinishedAttempt(task);
+					} else {
+						openReview(policy.advisory); // advisory creates feedback but leaves the worker reported
 					}
 				}
 			} else if (task.status === "running" && !probe.failed) {
@@ -3991,7 +4079,6 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		return { ...base, executeTool: preferHostExecutor ? (toolLauncher ?? nativeAgentLauncher(base)) : nativeAgentLauncher(base) };
 	}
 
-	const NOTIFY_REPORT_LIMIT = 8000;
 
 	/**
 	 * Record the reciprocal pi-web link so the native child nests (collapsible) under this session in pi-web,
@@ -4330,47 +4417,54 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		if (!isStaleAttempt && !consumedSync && !duplicateNotice) {
 			sentCompletionNotices.add(noticeKey);
 			const statusWord = info.success ? "completed" : info.status;
-			let report = info.reportText ?? "";
-			if (report.length > NOTIFY_REPORT_LIMIT) report = `${report.slice(0, NOTIFY_REPORT_LIMIT)}\n…(truncated; call get_subagent_result for the full report)`;
-			const errorLine = info.success ? "" : `\nError: ${(info.error ?? "unknown").slice(0, 500)}${info.logFile ? `\nLog: ${info.logFile}` : ""}`;
-			const msgDetails: Record<string, unknown> = {
-				sessionId,
-				status: statusWord,
-				role: info.role,
-				taskId: info.taskId,
-				...(activeRunId ? { runId: activeRunId } : {}),
-				completedAt: new Date().toISOString(),
-			};
-			// v1.3.1 Stage 2: surface the machine audit in the completion notice itself, so the parent
-			// can accept/reject from the notification without a follow-up ledger read. The ingestion path
-			// recomputes the same verdicts onto task.acceptanceAudit; computing here (from the same
-			// harness-observed inputs) guarantees the notice carries machine facts even when ingestion
-			// has not run yet. Failures are always listed; passes are summarized compactly.
-			let auditBlock = "";
 			const noticeTask = relatedTask ?? (info.taskId ? board().tasks.find(t => t.id === info.taskId) : undefined);
-			if (noticeTask && !isReviewTask(noticeTask) && info.success && Array.isArray(noticeTask.acceptance)) {
-				try {
-					const refs = collectEvidenceRefs(info.reportText ?? "", noticeTask.worktreePath || ctxStore.current?.cwd || process.cwd());
-					const extracted = extractStructuredEvidence(info.reportText ?? "", refs, {
-						observedCommands: info.observedCommands,
-						observedFailures: info.observedFailedCommands,
-						observedExecutions: info.observedExecutions,
-					});
-					const noticeVerdicts = computeAcceptanceAudit(noticeTask.acceptance, {
-						executions: extracted.executions ?? [],
-						cwd: ctxStore.current?.cwd || process.cwd(),
-						dispatchedAt: noticeTask.dispatchedAt,
-						worktreePath: noticeTask.worktreePath,
-					});
-					if (noticeVerdicts.length) {
-						const failed = noticeVerdicts.filter(v => !v.verified);
-						const passed = noticeVerdicts.length - failed.length;
-						auditBlock = `\n\n[ACCEPTANCE AUDIT] ${passed}/${noticeVerdicts.length} machine criteria verified` +
-							(failed.length ? ` — FAILURES (acceptance is machine-blocked until reworked):\n` + failed.map(v => `  ✗ ${v.criterion}: ${v.detail}`).join("\n") : " — all machine criteria PASS; safe to accept.");
-					}
-				} catch { /* audit is advisory in the notice; ingestion recomputes authoritatively */ }
+			const report = info.reportText ?? "";
+			let fullReportPath = info.logFile;
+			let receiptError = info.success ? undefined : (info.error ?? "unknown child failure");
+			let auditLines: string[] = [];
+			try {
+				fullReportPath = persistFullReportArtifact(noticeTask ?? { id: info.taskId ?? sessionId, runId: info.runId }, report) ?? fullReportPath;
+			} catch (err) {
+				receiptError = `[REPORT_PERSIST_FAILED] ${err instanceof Error ? err.message : String(err)}`;
+				console.error(receiptError);
 			}
-			const msgContent = `Subagent ${info.role} (${sessionId.slice(0, 8)}${info.taskId ? `, ${info.taskId}` : ""}) ${statusWord}.${failureNote ? ` ${failureNote}` : ""}${errorLine}${auditBlock}${report ? `\n\n${report}` : ""}`;
+			if (noticeTask && info.success) {
+				try {
+					// Extraction always reads the complete report and authentic harness observations, never
+					// the compact notification. No old/quota-requeued attempt donates acceptance evidence.
+					const refs = collectEvidenceRefs(report, noticeTask.worktreePath || ctxStore.current?.cwd || process.cwd());
+					const extracted = extractStructuredEvidence(report, refs, {
+						observedCommands: info.observedCommands, observedFailures: info.observedFailedCommands,
+						observedExecutions: info.observedExecutions, fullReportPath,
+					});
+					noticeTask.structuredEvidence = mergeStructuredEvidence(noticeTask.structuredEvidence, extracted);
+					if (fullReportPath) {
+						const pointer = `Full report stored at artifact: ${fullReportPath} (${report.length} chars; inline copy clipped to ${REPORT_INLINE_CLIP})`;
+						noticeTask.evidence = [...(noticeTask.evidence ?? []).filter(line => !line.startsWith("Full report stored at artifact: ")), pointer];
+					}
+					if (!isReviewTask(noticeTask)) {
+						auditLines = acceptanceAuditLines(computeAcceptanceAudit(noticeTask.acceptance, {
+							executions: extracted.executions ?? [], cwd: ctxStore.current?.cwd || process.cwd(),
+							dispatchedAt: noticeTask.dispatchedAt, worktreePath: noticeTask.worktreePath,
+						}));
+					}
+					board().revision++;
+					persist(); // durable pointer survives reload before the authoritative ingestion pass
+				} catch { /* the ingestion path still recomputes the authoritative machine audit */ }
+			}
+			const msgDetails: Record<string, unknown> = {
+				sessionId, status: statusWord, role: info.role, taskId: info.taskId,
+				...(activeRunId ? { runId: activeRunId } : {}), completedAt: new Date().toISOString(),
+				...(fullReportPath ? { fullReportPath } : {}),
+			};
+			let msgContent: string;
+			try {
+				msgContent = formatCompletionNotice({ task: noticeTask, taskId: info.taskId, role: info.role,
+					sessionId, status: statusWord, cleanExit: info.success, reportText: report,
+					auditLines, fullReportPath, error: receiptError, failureNote });
+			} catch {
+				msgContent = `[TASK REPORTED] ${info.taskId ?? sessionId} (${info.role}) | status=${statusWord}\nBLOCKER: artifact pointer exceeds receipt budget; inspect the task's structuredEvidence.fullReportPath in the ledger.`.slice(0, NOTIFY_REPORT_LIMIT);
+			}
 			if (activeInlineNoticeSink) {
 				activeInlineNoticeSink.push({ customType: "pi-web:subagent-notification", content: msgContent, details: msgDetails });
 				if (markCompletionNotified(relatedTask, activeRunId)) persist();
@@ -4872,7 +4966,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const verbose = Boolean((cfg as any).sessionPolicyVerbose ?? (cfg as any).session_policy_verbose);
 		const compact = !verbose && fullPolicyInjected && !opts?.forceFull;
 		fullPolicyInjected = true;
-		return ledgerPrompt(board(), freeSlots(), schedulableBatch(), { compact });
+		return ledgerPrompt(board(), freeSlots(), schedulableBatch(), { compact, reworkBrakeDefault: cfg.reworkBrakeDefault, reworkBrakeExplicit: cfg.reworkBrakeExplicit });
 	}
 
 	interface KnownSession {
@@ -6100,6 +6194,11 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					stage: { type: "string", enum: ["draft", "publish"], description: "Use draft to register work awaiting an external prerequisite such as integration or deployment. Draft work starts only after action publish." },
 					requestIds: { type: "array", items: { type: "string" } }, dependsOn: { type: "array", items: { type: "string" } },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
+					declaredReadOnly: { type: "boolean", description: "Read-only scouting/analysis; writePaths must be empty. SSOT exempts it unless independent review is explicitly requested." },
+					readMode: { type: "string", enum: ["strict", "snapshot"], description: "strict waits for writers; snapshot tolerates in-flight changes for read-only reconnaissance." },
+					sharedResources: { type: "array", items: { type: "string" }, description: "Exclusive resources such as devices, ports, deployment targets and databases; worktrees never isolate them." },
+					isolation: { type: "string", enum: ["worktree", "none"], description: "Task-owned workspace isolation; Native only. Integration and safe cleanup remain obligations." },
+					scouting: { type: "boolean", description: "Register a read-only scout and draft intent task; amend/publish after paths are known." },
 					acceptance: { type: "array", items: { type: "string" } },
 					deliverables: { type: "array", items: { type: "string" }, description: "v1.3.1 deliverables-first: exact output file paths this task owes. Each must be covered by writePaths and becomes a machine artifact: acceptance criterion (freshness-audited within the attempt window), and the dispatch prompt instructs the child to produce them first." },
 					brief: { type: "string", description: "Optional mutable working brief injected into dispatch/resume prompts. Acceptance remains the hard verification contract; amend briefs via action \"amend\"." },
@@ -6118,7 +6217,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					requestIds: { type: "array", items: { type: "string" }, description: "Link this existing task to open requests. This changes bookkeeping only and preserves the execution scope." },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
 					title: { type: "string" }, dependsOn: { type: "array", items: { type: "string" } },
-					retryAsRework: { type: "boolean" }, reason: { type: "string" }, evidence: { type: "array", items: { type: "string" } },
+					retryAsRework: { type: "boolean" }, publish: { type: "boolean", description: "Publish a fully specified draft/scouting task after amendment validation." }, reason: { type: "string" }, evidence: { type: "array", items: { type: "string" } },
 				}, required: ["id", "reason", "evidence"] } },
 				steers: { type: "array", items: { type: "object", properties: {
 					id: { type: "string" }, message: { type: "string" }, reason: { type: "string" },
