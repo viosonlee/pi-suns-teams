@@ -39,7 +39,11 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
-### 未发布优化：预算、SSOT 与审核卫生（Commit 1）
+### v1.4.0 — Williams 总控、阶段审核与低噪声报告
+
+本版本合并预算与审核策略对齐、Phase Gate 与双态依赖两阶段改造。完整变更、升级注意事项及验证范围见 [CHANGELOG.md](CHANGELOG.md)。
+
+#### 预算、SSOT 与审核卫生
 
 - 主会话完成通知总长 <=1200 字符，只保留状态/verdict、变更路径、机器审计、最多 3 条要点/阻塞及完整报告指针，不再把正文灌入 followUp。账本单次报告内联 <=1800 字符；完整内容照旧写入 `team-reports/`，结构化证据照旧从完整报告提取。
 - 恢复报告正文 <=2500 字符/80 行，保留头尾与单独的完整报告路径；CP 证据摘录 <=2000 字符。截短通知不会改变真实命令观测、fresh artifact 或指纹防陈旧验收。
@@ -47,9 +51,9 @@
 - `parentScoutQuota` 默认 **6**，轻量 `read` 上限 **240 行**。`defaultConfig()` fallback 与 `config/team.default.json` 一致；公开 schema 暴露只读/快照/共享资源/隔离/侦察与 `amend.publish`。
 - `reworkBrakeDefault: 1`、`reworkBrakeExplicit: 2` 可在 `team.json` 调回旧 `2/4`。刹车判定在计入本次 REWORK 后执行：普通默认首个 REWORK 即 blocked；Williams 明确裁决后才能给新一轮 requeue token，不能静默乒乓。
 - Williams 按 Solo（1–2 已知文件，不开 Teams）/轻委派（2–5 文件或实现+测试）/完整 Teams（>=3 真并行切片、高风险或长链路）路由。复杂目标先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，按验证闭环合并接口与调用方，常规片段优先机器验收并保留阶段末单次组合 CP 审核。
-- 本段描述工作分支能力，未执行安装/发布；下方版本段落是历史记录，不覆盖当前默认。
+- 下方 v1.3.x 及更早版本段落保留为历史记录；v1.4.0 当前默认以本节和 `config/team.default.json` 为准。
 
-### 未发布优化：Phase Gate、双态依赖与契约锚点（Commit 2）
+#### Phase Gate、双态依赖与契约锚点
 
 - **一等 Gate**：通常将切片与 `kind: "gate"`、`role: "cp"`、`declaredReadOnly: true`、`gateTaskIds` 同批原子登记，并用 `gateId` 互相绑定；也可在派发前绑定已有 ready 切片，不允许悬空成员或事后给已接受任务补 Gate。常规 Booker/Bridges 切片不再逐个开 reviewer，机器断言全部通过可自动接受；显式 `llm`/`reviewerRole` 和既有审核义务不被绕过。Gate 自动生成不可手工结算的证据聚合节点，整阶段只派发一个严格只读 CP。
 - **阶段闭环**：Gate 检查全部切片 AC、当前集成文件指纹、完整报告指针、实际命令退出码与 git diff 摘要。终止报告摄取时冻结全部写域字节；清理前仅为与冻结内容一致、且确实存在于 commit blob 的干净 worktree 保存 SHA/仓库身份，忽略文件和裸分支祖先关系不能冒充交付证明。安全 GC 可正常移除已合并树和分支，Gate 用保留 SHA 核验真实祖先关系，绝不把该证据当作强删许可。可用 `gateCheckCommand` 要求在当前代码写入完成之后启动的一次独立集成 QA/build 观测到准确命令 exit 0；先写测试再运行的同一 attempt 不能伪装成后启动的独立验证。未集成、缺契约、陈旧 manifest 或不完整执行身份均不接受 PASS。
@@ -57,7 +61,7 @@
 - **双态依赖**：字符串默认 `accepted`；对象可写 `{ "taskId": "W-1", "mode": "artifact_ready" }`。弱依赖只允许共享工作区的可逆文件编写/只读分析，且须完整报告和当前 attempt 新鲜交付物；输入版本、完整报告 SHA、文件 SHA/mtime 与写域指纹均固定。Ayton 只编写 tests/artifacts，Cameron 只编写文档并声明 `artifactReadyReversible: true`；不能运行 bash、MCP、网络、构建、部署、设备、包装器或会话工具。执行另建 accepted-edge verifier，避免边写脚本边被活动测试发现。
 - **失效传播**：上游 REWORK/契约或文件漂移使未接受的弱依赖产物失效。只有已核实旧执行终止、无活跃/不确定 reviewer 时才重新 ready；阻塞任务仍交 Williams 仲裁。最终 done 等上游接受且固定输入/全部写域字节未漂移，即使 `deliverables` 为空也保护产出；失效重回 ready 后必须重新执行，不能以 reason 接受旧产物。待结算 PASS 复核原 attempt 与实时指纹，重复探测旧报告不得重新冻结后来的代码。`enableArtifactReadyDep` 默认 true，false 退回强依赖启动时机，但不会抹掉已经获取的输入 pins。
 - **契约与能力事实**：复杂图先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，四节固定为 Goal / Non-Goals / Invariants & Interfaces / Final Verification Commands；工作与审核 brief 注入路径及 <=1200 字符摘要，Gate/弱依赖图有硬校验。`/team doctor` 展示真实 `TransportCapabilities`：Native 支持 worktree/custom cwd/阻塞等待，steering 下一次 resume 生效；Hosted 无 worktree/custom cwd/bwrap、同文件串行，支持 live steering，但结果检查不阻塞。架构咨询 CP 会话不能复用成代码审核者。
-- 本方案尚未安装/发布，也未实测真实任务 A/B；离线通过不等于已证明 Token 或墙钟时间下降。
+- 发布验证：`npm test` 57/57 测试文件通过，新增 SSOT/预算 14 项与 Gate/依赖 38 项契约用例。真实任务 A/B 尚未实测；离线通过不等于已证明 Token 或墙钟时间下降。发布不会自动覆盖本机安装、配置或运行中会话。
 
 ### v1.3.3 — 子セッション名と要求の関連付け
 
