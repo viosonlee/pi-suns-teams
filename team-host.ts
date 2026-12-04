@@ -295,6 +295,10 @@ function finish(id: string, attempt: HostedAttempt, snapshot: HostCheck, options
 	return completionResult(info);
 }
 
+export function hostedTransportCapabilities(): import("./team-runner.ts").TransportCapabilities {
+	return { worktree: false, customCwd: false, bwrapReadOnly: false, liveSteering: true, blockingWait: false };
+}
+
 export async function launchHostedSubagent(params: AgentCallParams, options: HostedRunnerOptions, signal?: AbortSignal): Promise<HostedLaunchResult> {
 	let id = optional(params.resume) ?? "";
 	// Set immediately before spawn/manage: a later failure may hide acceptance.
@@ -309,7 +313,8 @@ export async function launchHostedSubagent(params: AgentCallParams, options: Hos
 		const brief = typeof params.prompt === "string" ? params.prompt : "";
 		const name = subagentSessionName({ ...params, subagent_type: role });
 		const nameHeader = name ? `PI_TEAMS_SESSION_NAME: ${name}\n` : "";
-		const prompt = `PI_TEAMS_HOST_ROLE: ${role}\n${nameHeader}\n${profile.systemPrompt}\n\n${brief || "Continue your previous task from the current conversation and workspace state."}`;
+		const scopeHeader = params.scope ? `PI_TEAMS_HOST_SCOPE: ${JSON.stringify(params.scope)}\n` : "";
+		const prompt = `PI_TEAMS_HOST_ROLE: ${role}\n${scopeHeader}${nameHeader}\n${profile.systemPrompt}\n\n${brief || "Continue your previous task from the current conversation and workspace state."}`;
 		const attempt: HostedAttempt = { role, taskId: parseTeamTaskIdFromPrompt(brief), runId: optional(params.run_id), notBefore: Date.now() };
 		if (id) {
 			const baseline = await check(id, options);

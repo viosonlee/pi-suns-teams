@@ -129,7 +129,10 @@ test("the cp child is the sole default independent reviewer in read-only bwrap s
 	const goal = buildGoalPolicy(cfg);
 	assert.match(goal, /Legacy cpCallsSinceAudit values are deprecated/);
 	assert.match(goal, /never authorize an audit/);
-	assert.match(goal, /does not stop the goal/);
+	// v1.4: counters are not approvals, but real rework brakes and mandatory Gate PASS still block.
+	assert.match(goal, /counters are statistics, not approvals/);
+	assert.match(goal, /task reliability brakes remain enforced/);
+	assert.match(goal, /mandatory Gate PASS, dependency pins, integration and safe cleanup still gate GOAL_COMPLETE/);
 });
 
 test("Booker is directly eligible for difficult implementation and local decisions without failure thresholds", () => {

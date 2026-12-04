@@ -395,11 +395,14 @@ try {
 			if (oldBin === undefined) delete process.env.PI_BIN; else process.env.PI_BIN = oldBin;
 		}
 	}));
-	await runAsync("hosted cwd limitation fails closed: no prompt-only worktree isolation", () => withHarness({ hosted: true }, async h => {
+	// v1.4 optimization: actual capabilities prevent even attempting worktree provisioning on Hosted.
+	// Same-file work remains serial, without a synthetic provisioning failure or prompt-only isolation.
+	await runAsync("hosted capability serializes same-file work without attempting worktree isolation", () => withHarness({ hosted: true }, async h => {
 		await h.pump(); assert.equal((await h.agent()).block, true);
 		assert.equal(h.launches.length, 0);
 		assert.equal(h.task().isolation, undefined);
-		assert.match(h.task().evidence[0], /hosted transport cannot set worktree cwd/);
+		assert.equal(h.task().autoWorktreeFailedAt, undefined);
+		assert.ok(!h.task().evidence.some(line => line.startsWith("auto-worktree-failed:")));
 		assert.equal(taskConflict(h.task("W-a"), h.task()), true);
 	}));
 	await runAsync("persisted auto-owned worktree cannot dispatch through hosted scheduler or manual Agent", async () => {

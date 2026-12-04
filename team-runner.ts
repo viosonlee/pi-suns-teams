@@ -41,6 +41,21 @@ export interface AgentProfile {
 	loadContextFiles: boolean;
 }
 
+export interface TransportCapabilities { worktree: boolean; customCwd: boolean; bwrapReadOnly: boolean; liveSteering: boolean; blockingWait: boolean }
+
+export function nativeTransportCapabilities(bwrapReadOnly = fs.existsSync("/usr/bin/bwrap")): TransportCapabilities {
+	return { worktree: true, customCwd: true, bwrapReadOnly, liveSteering: false, blockingWait: true };
+}
+
+/** A speculative author may read/edit declared files, never execute code or use remote tools. */
+export function restrictSpeculativeTools(tools: string[], scope?: { speculativeFileOnly?: boolean; isReadOnly?: boolean }): string[] {
+	if (!scope?.speculativeFileOnly) return tools;
+	const allowed = new Set(scope.isReadOnly ? ["read", "grep", "find", "ls"] : ["read", "edit", "write", "grep", "find", "ls"]);
+	const narrowed = tools.filter(tool => allowed.has(tool));
+	if (!narrowed.length) throw new Error("artifact_ready scopes require an explicitly allowed file-only role tool.");
+	return narrowed;
+}
+
 export interface ChildCompletion {
 	sessionId: string;
 	role: string;
@@ -112,7 +127,7 @@ export interface AgentCallParams {
 	/** Ledger run id; recorded on markers so recovery can bind terminal evidence to this attempt. */
 	run_id?: string;
 	/** Authoritative task write scope passed by the parent dispatcher (persisted in pi-web:subagent). */
-	scope?: { id: string; writePaths: string[]; isReadOnly?: boolean };
+	scope?: { id: string; writePaths: string[]; isReadOnly?: boolean; speculativeFileOnly?: boolean };
 }
 
 /** タスクの識別子を残し、役割説明から独立した短い会話名を作る。 */
@@ -618,10 +633,14 @@ export async function launchNativeSubagent(
 		return { sessionId: params.resume || "", isError: true, status: "failed", error: "Native subagent spawning is disabled (PI_TEAMS_DISABLE_NATIVE_SPAWN=1)." };
 	}
 
-	const profile = readAgentProfile(role, agentDir);
+	const declaredProfile = readAgentProfile(role, agentDir);
+	if (params.scope?.speculativeFileOnly && (!declaredProfile || !options.teamExtensionPath)) {
+		return { sessionId: params.resume || "", isError: true, status: "failed", error: "artifact_ready launch requires a role profile and the parent-loaded scope-guard extension." };
+	}
+	const profile = params.scope?.speculativeFileOnly && declaredProfile ? { ...declaredProfile, loadMcp: false, loadSkills: false, loadExtensions: false, loadContextFiles: false } : declaredProfile;
 	const effectiveModel = sanitizeModelOverride(params.model) || sanitizeModelOverride(options.getModelOverride?.(role)) || sanitizeModelOverride(profile?.model);
 	const effectiveThinking = sanitizeModelOverride(params.thinking) || sanitizeModelOverride(options.getThinkingOverride?.(role)) || sanitizeModelOverride(profile?.thinking);
-	const effectiveTools = profile?.tools || defaultToolsForRole(role);
+	const effectiveTools = restrictSpeculativeTools(profile?.tools || defaultToolsForRole(role), params.scope);
 
 	// New child files go into the project directory; lookups scan the sessions root (team-recovery contract).
 	const sessionsDir = getSessionDirPath(cwd, agentDir);

@@ -24,10 +24,12 @@
    - **Full Teams**: >=3 genuinely independent parallel slices, high-risk concurrency/protocol changes, or multi-stage build/deploy/hardware QA chains. Do not invent parallel work from file count.
 2. **Anti-Drift Contract First**: Before registering a complex multi-task goal, Williams writes `.pi-team/TASK_CONTRACT.md` (<=40 lines): `Goal`, `Non-Goals`, `Core Invariants/Interfaces`, `Final Verification Commands`. This static anchor is bookkeeping, not product implementation; reference it in every worker brief and CP review.
 3. **Slice by Verification Loop, Not File Count**: Group tightly coupled interface+callers into ONE task, using write-conflict domains and a closed verification loop. Only materialize detailed tasks for the current and next wave. Do not mechanically split coupled files or blanket-lock `tests/`.
-4. **Prefer Integrated Stage-End Review**: Routine slices use harness-verified `deterministic` + `autoAccept: true` (or explicit `none` plus Williams acceptance). Preserve one independent combined CP review of the integrated diff when risk requires it; retain integration/regression/cleanup obligations.
+4. **Prefer First-Class Phase Gates**: Before dispatch, register `kind: "gate"`, `role: "cp"`, `declaredReadOnly: true`, `gateTaskIds: [...]` and bind routine slices with `gateId`. Harness-verified `deterministic` + `autoAccept: true` (or explicit `none` plus Williams acceptance) releases routine slices; one independent Gate checks their integrated diff, all AC and invariants. Explicit `llm`/`reviewerRole` and existing holds remain blocking. External accepted dependencies on a slice wait for its Gate, and GOAL_COMPLETE cannot bypass a missing Gate PASS. Keep integration/regression/cleanup obligations.
 5. **One-Strike Arbitration**: Default consecutive-REWORK brake is **1**, explicit `llm`/`reviewerRole` brake **2** (`reworkBrakeDefault`/`reworkBrakeExplicit` may override). A triggering verdict blocks automatic relaunch. Williams clarifies AC, narrows scope, changes approach or assigns Booker before granting a fresh one-round requeue token. Zero-progress/fingerprint holds remain enforced; never blindly requeue.
 6. **Reuse Context**: Resume a stopped worker for same-scope rework; pass compact paths, `symbol:line`, constraints and commands, not repeated conversations or full reports.
-7. **Preserve Reliability**: Persist leases/attempt identities before dispatch; preserve stale-review fingerprints, uncertain write locks, harness-observed command and fresh-artifact gates, safe GC/integration, additive old obligations and final goal audit. Token savings never waive these invariants.
+7. **Preserve Reliability**: Persist leases/attempt identities before dispatch; preserve stale-review fingerprints/epochs/nonces, uncertain write locks, harness-observed commands, fresh artifacts, safe GC/integration, additive old obligations and final goal audit. Token savings never waive them. Gate REWORK must identify exact slice IDs; append `gateFixFor` repair tasks and explicitly rearm the blocked Gate, never reopen accepted innocent slices.
+8. **Dual Dependency Edges**: A string dependency means `accepted`. `{ taskId, mode: "artifact_ready" }` may start only reversible file-only Ayton tests/artifact authoring, Cameron documentation (`artifactReadyReversible: true`), or declared-read-only analysis. No bash/MCP/network/build/deploy/device/review/worktree/resources; execution belongs to a separate accepted-edge verifier. Fresh complete artifacts/report/version are pinned; stale unfinished consumers rerun only after proven termination, never against a live/uncertain owner. Final done requires accepted upstream and unchanged inputs/outputs. `enableArtifactReadyDep: false` restores strong launch timing while retaining already acquired pins.
+9. **Transport-Aware Planning**: Read the actual capability matrix and `/team doctor`. Hosted has no worktree/custom cwd/bwrap and must serialize same-file writes; its result checks are nonblocking. Native can use owned worktrees and blocking waits, but steering applies on resume, not live. Architecture-consult CP sessions cannot be reused as code-review sessions.
 
 ---
 
@@ -83,7 +85,7 @@ When registering tasks via `tools.team_tasks({ action: "add", tasks: [...] })`, 
   title: string;             // Clear, imperative summary of the task
   role: "cp" | "booker" | "bridges" | "ayton" | "cameron";
   requestIds: string[];       // Parent Q-* ids this task fulfills (must exist and be open)
-  dependsOn: string[];        // Prerequisite W-* task IDs; [] if none
+  dependsOn: Array<string | { taskId: string; mode?: "accepted" | "artifact_ready" }>; // string = accepted
   readPaths: string[];        // Files/folders the worker will read
   writePaths: string[];       // Files/folders the worker will modify; [] for read-only roles
   acceptance: string[];       // Concrete criteria with verifiable evidence
@@ -96,13 +98,19 @@ When registering tasks via `tools.team_tasks({ action: "add", tasks: [...] })`, 
   isolation?: "none" | "worktree";
   scouting?: boolean;
   deliverables?: string[];   // exact output paths covered by writePaths
+  kind?: "work" | "gate";
+  gateId?: string;
+  gateTaskIds?: string[];
+  gateCheckCommand?: string;  // fresh primary-workspace observed QA/build exit 0
+  gateFixFor?: string;        // targeted repair for an actual unresolved Gate defect
+  artifactReadyReversible?: boolean;
 }
 ```
 
 ### 3.3 Concurrency & Scope Safety
 - **Read/Read**: Tasks with overlapping `readPaths` CAN run concurrently in parallel.
 - **Write/Write & Write/Read**: If Task A writes to a path that Task B reads or writes, the scheduler **automatically serializes** them to prevent race conditions.
-- **Scope Discipline**: Always declare the narrowest possible `writePaths` (e.g., `["src/auth/jwt.ts"]` instead of `["src/"]`).
+- **Scope Discipline**: Declare narrow concrete `writePaths`; merge coupled interface/caller files into one verification loop rather than mechanical file-count slices. Native worktrees isolate files, not devices/ports/databases; Hosted same-file writes remain serial. Declared recursive reads conflict with writes; broad directory scouting is not a full recursive reservation.
 
 ---
 
@@ -110,7 +118,7 @@ When registering tasks via `tools.team_tasks({ action: "add", tasks: [...] })`, 
 
 1. **Review Selection (v1.2.0)**:
    - `ayton` (QA / real-device verification) and `cameron` (Release / Ops / Docs) with `reviewTier` unset default to CP-review exemption so verification, packaging, deployment, and documentation settle fast without waiting on a `cp` child.
-   - `booker` and `bridges` (product code writers) require independent `W-rev-*` review by default when `reviewTier` is unset; explicit `reviewTier: "none"` waives worker review for bounded read-only analysis or small, granular, non-decision tasks.
+   - Ungated `booker`/`bridges` retain default independent review. Valid `gateId` membership transfers routine slice semantics to one strict CP Gate; explicit `llm`/`reviewerRole` and existing reviewer obligations remain blocking. Fully machine-verifiable slices with `autoAccept: true` may self-settle; `none` waives per-slice review, not Gate/goal acceptance.
    - Exemption changes routing only. The delivery stays `reported` and Head Coach accepts it with one `team_tasks update status="done"` after checking the evidence. Only explicit `deterministic` + objective assertions settles automatically; the ledger never infers `done` from report prose. Machine assertions are `file:`/`artifact:` (exists, non-empty) and `exit code 0`; test-count prose such as "15 passed" is NOT auto-verified and therefore routes to review.
    - `decideReviewPolicy()` is the single review-policy source for reception, auto-settlement and manual acceptance. `declaredReadOnly` and non-review CP briefs default to reported/no reviewer unless explicitly opted in.
    - `reviewTier: "llm"`, `autoAccept: false`, or `reviewerRole` explicitly requests review; explicit `none` beats `autoAccept: false` for spawn (but not an explicit reviewerRole). `advisory` creates independent feedback while the worker remains `reported`, never `reviewing`; it does not gate Williams acceptance or revive a terminal worker.
@@ -120,7 +128,7 @@ When registering tasks via `tools.team_tasks({ action: "add", tasks: [...] })`, 
    - Exemptions waive worker review only, not delivery/evidence, integration/cleanup obligations, or Head Coach's final goal audit/request closure.
 2. **Reviewer Independence**:
    - The worker who executed `W-k` CANNOT be assigned to `W-rev-k`.
-   - Preferred reviewers: `cp` (master/sandbox) or `booker`.
+   - CP is the independent default referee and mandatory Gate reviewer. Keep legacy explicit reviewer overrides independent/read-only for compatibility; never route routine review to a product writer by default. Architecture-consult contexts may not be reused for code review.
 3. **Structured Review Report**:
    - Start with the scoped delivered `git diff`, changed paths and harness-observed execution/acceptance logs; only read direct callers or invariants needed for AC. No whole-repository roaming.
    - P0/P1 only: AC violations, real build/logic/concurrency/security defects, broken callers/public contracts or Non-Goals violations. Nits, naming/style and absent-scope improvements belong in ADVISORY.
@@ -147,7 +155,7 @@ Tasks transition strictly through the following states in the ledger:
 - **`reported` != `done`**: A finished child turn produces a report, not proof of completion.
 - A task may reach `done` after required review passes, explicit deterministic machine gates pass, or main CP accepts a reported exempt delivery with evidence. Exempt deliveries are never settled automatically from prose. Pending integration/cleanup, failures, aborts, and unverified results MUST NOT be marked `done`.
 - An incomplete exempt report stays `reported` for completion/rework; the waiver does not create an extra CP review requirement. Existing reviewer obligations still apply.
-- Main CP must still perform the final goal audit and close linked requests only after their tasks and acceptance conditions are verified. Task acceptance/exemption is not user-goal completion.
+- Williams performs final goal audit and closes linked requests only after tasks, mandatory Gate PASS, accepted dependencies/current pins, integration and safe cleanup are verified. A reason cannot manually mark a Gate or its internal evidence aggregate done. Task acceptance/exemption is not user-goal completion.
 
 ---
 

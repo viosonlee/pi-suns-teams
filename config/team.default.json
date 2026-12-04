@@ -19,6 +19,7 @@
   "parentScoutQuota": 6,
   "reworkBrakeDefault": 1,
   "reworkBrakeExplicit": 2,
+  "enableArtifactReadyDep": true,
   "agentWaitTimeoutSeconds": 600,
   "autoGcChildSessions": true,
   "gcReviewerCooldownMinutes": 60,

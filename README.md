@@ -49,6 +49,16 @@
 - Williams 按 Solo（1–2 已知文件，不开 Teams）/轻委派（2–5 文件或实现+测试）/完整 Teams（>=3 真并行切片、高风险或长链路）路由。复杂目标先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，按验证闭环合并接口与调用方，常规片段优先机器验收并保留阶段末单次组合 CP 审核。
 - 本段描述工作分支能力，未执行安装/发布；下方版本段落是历史记录，不覆盖当前默认。
 
+### 未发布优化：Phase Gate、双态依赖与契约锚点（Commit 2）
+
+- **一等 Gate**：通常将切片与 `kind: "gate"`、`role: "cp"`、`declaredReadOnly: true`、`gateTaskIds` 同批原子登记，并用 `gateId` 互相绑定；也可在派发前绑定已有 ready 切片，不允许悬空成员或事后给已接受任务补 Gate。常规 Booker/Bridges 切片不再逐个开 reviewer，机器断言全部通过可自动接受；显式 `llm`/`reviewerRole` 和既有审核义务不被绕过。Gate 自动生成不可手工结算的证据聚合节点，整阶段只派发一个严格只读 CP。
+- **阶段闭环**：Gate 检查全部切片 AC、当前集成文件指纹、完整报告指针、实际命令退出码与 git diff 摘要。终止报告摄取时冻结全部写域字节；清理前仅为与冻结内容一致、且确实存在于 commit blob 的干净 worktree 保存 SHA/仓库身份，忽略文件和裸分支祖先关系不能冒充交付证明。安全 GC 可正常移除已合并树和分支，Gate 用保留 SHA 核验真实祖先关系，绝不把该证据当作强删许可。可用 `gateCheckCommand` 要求在当前代码写入完成之后启动的一次独立集成 QA/build 观测到准确命令 exit 0；先写测试再运行的同一 attempt 不能伪装成后启动的独立验证。未集成、缺契约、陈旧 manifest 或不完整执行身份均不接受 PASS。
+- **定向返工**：CP 的 `NEXT:` 必须指出具体切片 ID。已接受切片不被重新打开；Williams 新增带 `gateId` / `gateFixFor` 的修复任务，接受后显式 rearm 被阻塞的 Gate。Gate `ESCALATE` 同样归档为阻塞审核 epoch，Williams 仲裁后可用新 nonce 重开，不会误当成已接受的不可变 Gate。下一阶段对切片的普通依赖也会等待所属 Gate 真正 PASS；手动 reason 不能直接标 Gate 或内部聚合节点 done。
+- **双态依赖**：字符串默认 `accepted`；对象可写 `{ "taskId": "W-1", "mode": "artifact_ready" }`。弱依赖只允许共享工作区的可逆文件编写/只读分析，且须完整报告和当前 attempt 新鲜交付物；输入版本、完整报告 SHA、文件 SHA/mtime 与写域指纹均固定。Ayton 只编写 tests/artifacts，Cameron 只编写文档并声明 `artifactReadyReversible: true`；不能运行 bash、MCP、网络、构建、部署、设备、包装器或会话工具。执行另建 accepted-edge verifier，避免边写脚本边被活动测试发现。
+- **失效传播**：上游 REWORK/契约或文件漂移使未接受的弱依赖产物失效。只有已核实旧执行终止、无活跃/不确定 reviewer 时才重新 ready；阻塞任务仍交 Williams 仲裁。最终 done 等上游接受且固定输入/全部写域字节未漂移，即使 `deliverables` 为空也保护产出；失效重回 ready 后必须重新执行，不能以 reason 接受旧产物。待结算 PASS 复核原 attempt 与实时指纹，重复探测旧报告不得重新冻结后来的代码。`enableArtifactReadyDep` 默认 true，false 退回强依赖启动时机，但不会抹掉已经获取的输入 pins。
+- **契约与能力事实**：复杂图先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，四节固定为 Goal / Non-Goals / Invariants & Interfaces / Final Verification Commands；工作与审核 brief 注入路径及 <=1200 字符摘要，Gate/弱依赖图有硬校验。`/team doctor` 展示真实 `TransportCapabilities`：Native 支持 worktree/custom cwd/阻塞等待，steering 下一次 resume 生效；Hosted 无 worktree/custom cwd/bwrap、同文件串行，支持 live steering，但结果检查不阻塞。架构咨询 CP 会话不能复用成代码审核者。
+- 本方案尚未安装/发布，也未实测真实任务 A/B；离线通过不等于已证明 Token 或墙钟时间下降。
+
 ### v1.3.3 — 子セッション名と要求の関連付け
 
 - 子会話名をタスクの要約・役割・タスク ID から生成する。ホスト管理の会話には短い名前を役割説明より前に渡し、子の最初の実行前に設定する。native 会話には開始時に記録し、既存の会話名を保持する。`/team status` は実際に読み込まれた拡張の版を表示する。

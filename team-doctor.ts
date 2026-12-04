@@ -9,7 +9,7 @@
 
 import { statSync } from "node:fs";
 import { pruneStaleReviews, terminalWork, type WorkLedger, type WorkTask } from "./team-ledger.ts";
-import { sanitizeModelOverride } from "./team-runner.ts";
+import { sanitizeModelOverride, type TransportCapabilities } from "./team-runner.ts";
 import { auditWorktrees, type WorktreeAuditReport } from "./team-worktree.ts";
 import type { ChildGcResult } from "./team-gc.ts";
 
@@ -22,6 +22,7 @@ export interface TeamDoctorFinding {
 }
 
 export interface TeamDoctorInput {
+	transportCapabilities?: TransportCapabilities;
 	enabled: boolean;
 	cwd: string;
 	ledger?: WorkLedger;
@@ -67,6 +68,12 @@ function isSentinelOrBlank(val: unknown): boolean {
 export function diagnoseTeamHealth(input: TeamDoctorInput): TeamDoctorReport {
 	const now = input.nowMs ?? Date.now();
 	const findings: TeamDoctorFinding[] = [];
+	if (input.transportCapabilities) {
+		const capabilities = input.transportCapabilities;
+		findings.push({ code: "transport_capabilities", severity: "info", autoFixable: false,
+			summary: `Actual transport capabilities: ${JSON.stringify(capabilities)}; read-only isolation=${capabilities.bwrapReadOnly ? "bwrap (read-only lanes)" : "extension interception (no bwrap isolation)"}.`,
+			fixHint: capabilities.worktree ? "Native: task-owned worktrees/custom cwd supported; steering is queued for resume, not live. Preserve integrated/clean/idle GC guards." : "Hosted: shared workspace only; serialize same-file writes, never assume custom cwd/worktree/bwrap. Live steering supported; result checks are nonblocking." });
+	}
 	const tasks: WorkTask[] = input.ledger?.tasks ?? [];
 	const openTasks = tasks.filter(t => !terminalWork(t.status));
 	const blockedTasks = openTasks.filter(t => t.status === "blocked");

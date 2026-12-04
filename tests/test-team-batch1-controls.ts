@@ -160,9 +160,10 @@ try {
 		assert.deepEqual(task.briefHistory[0].fields, ['brief']);
 		assert.equal(task.briefHistory[0].reason, 'operator clarification');
 		// Amend acceptance and paths.
-		amendTask(board, { id: 'W-1', acceptance: ['a1', 'a2'], writePaths: ['src/x', 'src/y'], title: 'renamed', dependsOn: [], reason: 'scope adjustment', evidence: ['approved'], by: 'parent' });
+		amendTask(board, { id: 'W-1', acceptance: ['a1', 'a2'], writePaths: ['src/x', 'src/y'], title: 'renamed', dependsOn: [], reason: 'scope adjustment', evidence: ['approved'], by: 'parent' }, root);
 		assert.deepEqual(task.acceptance, ['a1', 'a2']);
-		assert.deepEqual(task.writePaths, ['src/x', 'src/y']);
+		// v1.4: AMEND now resolves scopes against the explicit workspace like registration.
+		assert.deepEqual(task.writePaths, [join(root, 'src/x'), join(root, 'src/y')]);
 		assert.equal(task.title, 'renamed');
 		assert.equal(task.briefHistory.length, 2);
 		// Terminal tasks are immutable.

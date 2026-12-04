@@ -1,12 +1,48 @@
 /** Persistent additive work ledger. No model calls or host lifecycle rewrites. */
-import { resolve, isAbsolute } from "node:path";
-import { normalizeScopePath, scopeBase, overlap as scopeOverlap, scopePathsConflict } from "./team-scope.ts";
-import { existsSync, statSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { resolve, isAbsolute, relative, dirname, join } from "node:path";
+import { normalizeScopePath, scopeBase, overlap as scopeOverlap, scopePathsConflict, isDirScope, scopeAllowsWrite } from "./team-scope.ts";
+import { existsSync, statSync, lstatSync, realpathSync, readFileSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomUUID, createHash } from "node:crypto";
 
 export type WorkStatus = "planned" | "ready" | "queued" | "running" | "uncertain" | "reported" | "reviewing" | "done" | "blocked" | "cancelled" | "superseded" | "failed";
 export type RequestStatus = "open" | "done" | "cancelled" | "superseded";
 export type ReviewVerdict = "PASS" | "REWORK" | "ESCALATE" | "INCOMPLETE" | "STALE";
+export type TaskKind = "work" | "gate";
+export type DepMode = "accepted" | "artifact_ready";
+export type TaskDep = string | { taskId: string; mode?: DepMode };
+export const dependencyId = (dep: TaskDep): string => typeof dep === "string" ? dep : dep.taskId;
+export const dependencyMode = (dep: TaskDep): DepMode => typeof dep === "string" ? "accepted" : dep.mode ?? "accepted";
+export const dependencyIds = (deps: readonly TaskDep[]): string[] => deps.map(dependencyId);
+export const formatDependency = (dep: TaskDep): string => dependencyMode(dep) === "artifact_ready" ? `${dependencyId(dep)}@artifact_ready` : dependencyId(dep);
+
+/** One parser for registration, splitting, amendments and schema-backed calls. Never coerce objects to strings. */
+export function parseDependencies(value: unknown, field = "dependsOn"): TaskDep[] {
+	if (value === undefined || value === null) return [];
+	if (!Array.isArray(value)) throw new Error(`${field} must be a dependency array.`);
+	const result: TaskDep[] = []; const seen = new Map<string, DepMode>();
+	for (const raw of value) {
+		let dep: TaskDep;
+		if (typeof raw === "string" && raw.trim()) dep = raw.trim();
+		else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+			const node = raw as Record<string, unknown>;
+			if (Object.keys(node).some(key => key !== "taskId" && key !== "mode") || typeof node.taskId !== "string" || !node.taskId.trim()
+				|| (node.mode !== undefined && node.mode !== "accepted" && node.mode !== "artifact_ready")) throw new Error(`${field}: invalid dependency object; use { taskId, mode: accepted | artifact_ready }.`);
+			dep = { taskId: node.taskId.trim(), ...(node.mode === undefined ? {} : { mode: node.mode as DepMode }) };
+		} else throw new Error(`${field}: every dependency must be a non-empty task id or { taskId, mode }.`);
+		const id = dependencyId(dep), mode = dependencyMode(dep);
+		if (seen.has(id)) { if (seen.get(id) !== mode) throw new Error(`${field}: conflicting dependency modes for ${id}.`); continue; }
+		seen.set(id, mode); result.push(dep);
+	}
+	return result;
+}
+export interface ArtifactSnapshot { path: string; mtimeMs: number; size: number; sha256: string }
+export interface ArtifactPublication { deliveryVersion: string; cwd: string; logicalCwd: string; at: string; reportPath: string; reportSha256: string; artifacts: ArtifactSnapshot[]; contractHash: string; pathsHash: string }
+export interface DependencyPin { taskId: string; cwd: string; logicalCwd: string; deliveryVersion: string; contractHash: string; reportSha256: string; artifacts: ArtifactSnapshot[]; pathsHash: string }
+export interface GateManifestMember { taskId: string; deliveryVersion: string; contractHash: string; acceptance: string[]; writePaths: string[]; deliverables: string[]; pathsHash: string; reportPath?: string; role?: string; cwd?: string; dispatchedAt?: string; executions: Array<{ command: string; exitCode: number }> }
+export interface GateManifest { version: 1; gateId: string; epoch: number; contractHash: string; members: GateManifestMember[]; checkCommand?: string; baseSha?: string }
+export interface LedgerRuntime { cwd: string; enableArtifactReadyDep?: boolean; worktree?: boolean }
+
 
 /**
  * Immutable history of ONE closed review attempt epoch of a canonical reviewer slot.
@@ -37,7 +73,23 @@ export interface WorkRequest {
 }
 export interface WorkTask {
 	id: string; title: string; requestIds: string[]; role: string;
-	dependsOn: string[]; readPaths: string[]; writePaths: string[]; acceptance: string[];
+	dependsOn: TaskDep[]; readPaths: string[]; writePaths: string[]; acceptance: string[];
+	kind?: TaskKind; gateId?: string; gateTaskIds?: string[]; gateCheckCommand?: string;
+	/** Explicit link for a NEW targeted repair; terminal original slices are never reopened. */
+	gateFixFor?: string;
+	/** Weak-edge writers must opt in; runtime narrows all speculative child tools to file-only operations. */
+	artifactReadyReversible?: boolean;
+	/** Engine-owned materialization and provenance. Public registration/amendment cannot supply these. */
+	_gateAggregateFor?: string; _gateWorkspace?: string; _gateEpoch?: number; _gateManifestHash?: string;
+	_gateManifestPath?: string; _gateManifestArtifactHash?: string; _gateBaseSha?: string;
+	_gateManifest?: GateManifest; _gateReviewSessionId?: string; _gateAffectedTaskIds?: string[];
+	/** Trusted clean completion proof, retained before safe worktree/branch cleanup and bound to one delivery. */
+	_worktreeCommitProof?: { sha: string; deliveryVersion: string; contractHash: string; commonDir: string; capturedAt: string; pathsHash?: string };
+	_artifactPublication?: ArtifactPublication; _dependencyPins?: DependencyPin[]; _inputStale?: string[];
+	_finishedDelivery?: { deliveryVersion: string; at: string; reportSha256: string; reportPath?: string; cwd?: string; logicalCwd?: string; pathsHash?: string; contractHash?: string };
+	_dependencyPinHistory?: Array<{ at: string; reason: string; pins: DependencyPin[] }>;
+	_pendingSettlement?: { kind: "deterministic" | "review"; deliveryVersion: string; attemptId?: string; fingerprint?: string };
+	_contractPath?: string; _contractHash?: string;
 	status: WorkStatus; evidence: string[]; reason?: string; replacementIds?: string[];
 	/** Read liveness policy for read-only tasks: "strict" (default) waits for in-flight writers; "snapshot" reads may run concurrently with in-flight writers. */
 	readMode?: "strict" | "snapshot";
@@ -47,7 +99,7 @@ export interface WorkTask {
 	worktreeBranch?: string;
 	/** A failed auto-provision attempt is sticky: keep serial scope checks and do not retry each pump. */
 	autoWorktreeFailedAt?: string;
-	sessionId?: string; runId?: string; dispatchedAt?: string; archivedAt?: string; queueNote?: string;
+	sessionId?: string; runId?: string; dispatchedAt?: string; archivedAt?: string; queueNote?: string; completedAt?: string;
 	/** Persisted transport: new pi-web children are host-managed; legacy process children stay native. */
 	executionTransport?: "hosted" | "native";
 	/** Last attempt runId whose completion notice or synchronous retrieval has already been consumed by parent. */
@@ -115,7 +167,536 @@ export interface WorkLedger {
 	version: 1; revision: number; nextRequest: number; nextTask: number;
 	requests: WorkRequest[]; tasks: WorkTask[]; pendingInputIds?: string[]; pendingInternalPrompts?: string[];
 	reviewRecords?: ReviewRecord[];
+	/** Parent-supplied scheduling facts; persisted independently from child/model report data. */
+	_runtime?: LedgerRuntime;
 }
+const digest = (value: string | Uint8Array): string => createHash("sha256").update(value).digest("hex");
+const taskContractDigest = (task: WorkTask): string => digest(JSON.stringify({ acceptance: task.acceptance, readPaths: task.readPaths, writePaths: task.writePaths, deliverables: task.deliverables ?? [] }));
+export const hasArtifactReadyDependencies = (task: WorkTask): boolean => task.dependsOn.some(dep => dependencyMode(dep) === "artifact_ready");
+
+/** Explicit runtime facts originate in the parent, never in a worker completion report. */
+export function configureLedgerRuntime(board: WorkLedger, runtime: LedgerRuntime): void {
+	board._runtime = { cwd: resolve(runtime.cwd), enableArtifactReadyDep: runtime.enableArtifactReadyDep !== false, worktree: runtime.worktree };
+}
+
+export interface StaticTaskContract { path: string; summary: string; hash?: string; error?: string }
+export function readStaticTaskContract(cwd: string): StaticTaskContract {
+	const path = resolve(cwd, ".pi-team/TASK_CONTRACT.md");
+	try {
+		const stat = lstatSync(path);
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536) throw new Error("contract must be a regular file of at most 64 KiB");
+		assertWorkspacePath(cwd, path);
+		const content = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
+		if (content.trimEnd().split("\n").length > 40) throw new Error("contract exceeds 40 lines");
+		const headings = [/^(?:#{1,4}\s+)?Goal\s*:?\s*$/im, /^(?:#{1,4}\s+)?Non-Goals\s*:?\s*$/im, /^(?:#{1,4}\s+)?(?:Core\s+)?Invariants\s*(?:&|\/|and)\s*Interfaces\s*:?\s*$/im, /^(?:#{1,4}\s+)?Final Verification Commands\s*:?\s*$/im];
+		const sections = headings.map(header => header.exec(content));
+		if (sections.some(section => !section)) throw new Error("contract requires Goal / Non-Goals / Invariants & Interfaces / Final Verification Commands headings");
+		for (let i = 0; i < sections.length; i++) {
+			const start = sections[i]!.index + sections[i]![0].length, end = sections[i + 1]?.index ?? content.length;
+			if (end <= start || !content.slice(start, end).trim()) throw new Error("contract sections must be ordered and nonempty (use explicit None when appropriate)");
+		}
+		return { path, summary: content.slice(0, 1200), hash: digest(content) };
+	} catch (error) {
+		return { path, summary: "TASK_CONTRACT unavailable: Williams must write the <=40-line static contract before a complex/new-feature graph.", error: String((error as Error).message ?? error) };
+	}
+}
+
+/** Reject escaping/symlink ancestors before provenance reads; paths remain within the declared workspace. */
+function assertWorkspacePath(cwd: string, path: string): void {
+	const root = resolve(cwd), full = resolve(path), rel = relative(root, full);
+	if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) throw new Error(`path escapes workspace: ${path}`);
+	let ancestor = full;
+	while (!existsSync(ancestor)) { const parent = dirname(ancestor); if (parent === ancestor) throw new Error(`unreadable workspace path: ${path}`); ancestor = parent; }
+	const realRoot = realpathSync(root), realAncestor = realpathSync(ancestor), realRel = relative(realRoot, realAncestor);
+	if (realRel === ".." || realRel.startsWith("../") || isAbsolute(realRel)) throw new Error(`symlink escapes workspace: ${path}`);
+}
+function artifactSnapshot(cwd: string, path: string, start?: number, end?: number): ArtifactSnapshot {
+	const full = resolve(cwd, path); assertWorkspacePath(cwd, full);
+	const stat = lstatSync(full);
+	if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > 64 * 1024 * 1024) throw new Error(`artifact must be a nonempty regular file <=64 MiB: ${path}`);
+	if (start !== undefined && (stat.mtimeMs < start || (end !== undefined && stat.mtimeMs > end))) throw new Error(`artifact is outside current attempt window: ${path}`);
+	return { path, mtimeMs: stat.mtimeMs, size: stat.size, sha256: digest(readFileSync(full)) };
+}
+function logicalTaskScopePath(task: WorkTask, raw: string, cwd: string): string {
+	const path = scopeBase(raw);
+	if (!isAbsolute(path)) return path;
+	if (task.worktreePath) { const rel = relative(resolve(task.worktreePath), path).replace(/\\/g, "/"); if (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel)) return rel; }
+	return relative(resolve(cwd), path).replace(/\\/g, "/");
+}
+function primaryTaskWritePaths(task: WorkTask, cwd: string): string[] {
+	return task.writePaths.map(path => resolve(cwd, logicalTaskScopePath(task, path, cwd)) + (isDirScope(path) ? "/" : ""));
+}
+function publicationPathsHash(task: WorkTask, executionCwd: string, logicalCwd: string): string {
+	const paths = task.writePaths.map(path => logicalTaskScopePath(task, path, logicalCwd));
+	return digest(JSON.stringify(gateScopeFiles(executionCwd, paths).map(path => [path, existsSync(resolve(executionCwd, path)) ? digest(readFileSync(resolve(executionCwd, path))) : "MISSING"])));
+}
+function publicationMatches(task: WorkTask): boolean {
+	const pub = task._artifactPublication;
+	if (!pub || pub.deliveryVersion !== deliveryVersionOf(task) || pub.contractHash !== taskContractDigest(task) || task._inputStale?.length || !["reported", "reviewing", "done"].includes(task.status)) return false;
+	try {
+		const reportStat = lstatSync(pub.reportPath);
+		if (!reportStat.isFile() || reportStat.isSymbolicLink() || digest(readFileSync(pub.reportPath)) !== pub.reportSha256 || pub.artifacts.length === 0 || pub.artifacts.length !== (task.deliverables ?? []).length) return false;
+		if (!pub.pathsHash || !pub.logicalCwd || publicationPathsHash(task, pub.cwd, pub.logicalCwd) !== pub.pathsHash) return false;
+		return pub.artifacts.every(pin => { const live = artifactSnapshot(pub.cwd, pin.path); return live.sha256 === pin.sha256 && live.size === pin.size && live.mtimeMs === pin.mtimeMs; });
+	} catch { return false; }
+}
+
+/** Frozen terminal bytes apply to every declared write scope, even when deliverables is empty. */
+function finishedDeliveryMatches(task: WorkTask): boolean {
+	const finished = task._finishedDelivery;
+	if (!finished || finished.deliveryVersion !== deliveryVersionOf(task) || !finished.pathsHash || !finished.cwd || !finished.logicalCwd || !finished.reportPath
+		|| finished.contractHash !== taskContractDigest(task) || !["reported", "reviewing", "done"].includes(task.status)) return false;
+	try {
+		const stat = lstatSync(finished.reportPath);
+		return stat.isFile() && !stat.isSymbolicLink() && digest(readFileSync(finished.reportPath)) === finished.reportSha256
+			&& publicationPathsHash(task, finished.cwd, finished.logicalCwd) === finished.pathsHash;
+	} catch { return false; }
+}
+
+/** Capture immutable ancestry evidence, NEVER cleanup permission or report-prose evidence. */
+export function captureWorktreeCommitProof(task: WorkTask, cwd: string): boolean {
+	const version = deliveryVersionOf(task), contractHash = taskContractDigest(task), finished = task._finishedDelivery;
+	if (task._worktreeCommitProof?.deliveryVersion === version && task._worktreeCommitProof.contractHash === contractHash
+		&& Boolean(finished?.pathsHash) && task._worktreeCommitProof.pathsHash === finished?.pathsHash) return true;
+	delete task._worktreeCommitProof;
+	if (!task.worktreeOwned || !task.worktreePath || !finishedDeliveryMatches(task)) return false;
+	try {
+		const source = resolve(task.worktreePath), env = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
+		const git = (directory: string, args: string[]) => execFileSync("git", args, { cwd: directory, env, timeout: 4000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+		const commonDir = realpathSync(resolve(cwd, git(cwd, ["rev-parse", "--git-common-dir"])));
+		if (commonDir !== realpathSync(resolve(source, git(source, ["rev-parse", "--git-common-dir"])))) return false;
+		if (git(source, ["status", "--porcelain=v1", "--untracked-files=all"])) return false;
+		const sha = git(source, ["rev-parse", "HEAD"]);
+		if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(sha)) return false;
+		const gitRoot = realpathSync(git(source, ["rev-parse", "--show-toplevel"]));
+		const scoped = gateScopeFiles(source, task.writePaths.map(path => logicalTaskScopePath(task, path, cwd)));
+		for (const path of scoped) {
+			const full = resolve(source, path), objectPath = relative(gitRoot, full).replace(/\\/g, "/");
+			const present = existsSync(full);
+			try {
+				const committed = execFileSync("git", ["cat-file", "blob", `${sha}:${objectPath}`], { cwd: source, env, timeout: 4000, stdio: ["ignore", "pipe", "ignore"] });
+				if (!present || digest(committed) !== digest(readFileSync(full))) return false;
+			} catch { if (present) return false; } // Ignored/untracked bytes are not in this commit.
+		}
+		task._worktreeCommitProof = { sha, deliveryVersion: version, contractHash, commonDir, capturedAt: new Date().toISOString(), pathsHash: finished!.pathsHash };
+		return true;
+	} catch { return false; }
+}
+
+/** Called ONLY after an attributable, clean, terminal harness report has been persisted. */
+export function recordArtifactPublication(board: WorkLedger, task: WorkTask, cwd: string, cleanExit: boolean): boolean {
+	delete task._artifactPublication;
+	const start = Date.parse(task.dispatchedAt ?? ""), end = Date.now(), reportPath = task.structuredEvidence?.fullReportPath;
+	if (!cleanExit || !Number.isFinite(start) || !reportPath || !["reported", "reviewing", "done"].includes(task.status)) return false;
+	const executionCwd = task.worktreePath ? resolve(task.worktreePath) : resolve(cwd), version = deliveryVersionOf(task);
+	try {
+		const reportStat = lstatSync(reportPath);
+		if (!reportStat.isFile() || reportStat.isSymbolicLink() || !reportStat.size || reportStat.mtimeMs < start) return false;
+		const reportSha256 = digest(readFileSync(reportPath));
+		// Re-probing one completed attempt must never re-freeze later bytes under its old identity.
+		if (task._finishedDelivery?.deliveryVersion === version) {
+			if (task._finishedDelivery.reportSha256 !== reportSha256 || !finishedDeliveryMatches(task)) return false;
+		} else {
+			task._finishedDelivery = { deliveryVersion: version, at: new Date(end).toISOString(), reportSha256, reportPath, cwd: executionCwd, logicalCwd: resolve(cwd),
+				contractHash: taskContractDigest(task), pathsHash: publicationPathsHash(task, executionCwd, resolve(cwd)) };
+		}
+		captureWorktreeCommitProof(task, cwd);
+		if (!task.deliverables?.length) return false;
+		const finished = task._finishedDelivery;
+		task._artifactPublication = { deliveryVersion: version, cwd: executionCwd, logicalCwd: resolve(cwd), at: finished.at, reportPath,
+			reportSha256, contractHash: taskContractDigest(task), pathsHash: finished.pathsHash!,
+			artifacts: task.deliverables.map(path => artifactSnapshot(executionCwd, path, start, Date.parse(finished.at) + 1)) };
+		return true;
+	} catch { return false; }
+}
+
+/** File-only capability allowlist, not a job-title heuristic. Native and Hosted enforce it at launch. */
+export function speculativeTaskProblem(task: WorkTask, cwd: string): string | undefined {
+	if (!hasArtifactReadyDependencies(task)) return undefined;
+	if (task.acceptance.some(criterion => EXIT_ASSERTION_RE.test(criterion))) return `${task.id}: artifact_ready authoring is file-only; put command execution in a separate accepted-edge verification task.`;
+	if (task.kind === "gate" || task._gateAggregateFor || isReviewTask(task)) return `${task.id}: gates/review targets cannot use artifact_ready edges.`;
+	if (task.sharedResources?.length || task.isolation === "worktree" || task.worktreePath) return `${task.id}: artifact_ready is limited to reversible, shared-workspace file-only work (no resources/worktrees).`;
+	if (task.declaredReadOnly && task.writePaths.length === 0) return undefined;
+	if (task.artifactReadyReversible !== true || !["ayton", "cameron"].includes(task.role)) return `${task.id}: artifact_ready writers require artifactReadyReversible:true and an authoring-only ayton/cameron lane.`;
+	if (!task.writePaths.length) return `${task.id}: authoring tasks must declare exact output files.`;
+	for (const raw of task.writePaths) {
+		const path = isAbsolute(raw) ? relative(resolve(cwd), raw).replace(/\\/g, "/") : raw.replace(/\\/g, "/").replace(/^\.\//, "");
+		if (/[\/]$/.test(raw) || path === ".." || path.startsWith("../") || isAbsolute(path)) return `${task.id}: speculative outputs must be exact workspace files.`;
+		if (task.role === "ayton" && !/^(?:tests?|__tests__|artifacts)\//i.test(path)) return `${task.id}: speculative ayton may only author tests/artifacts, not product or device state.`;
+		if (task.role === "cameron" && !/\.(?:md|mdx|rst|txt|csv)$/i.test(path)) return `${task.id}: speculative cameron may only author documentation, not builds/packages/deployments.`;
+		try { assertWorkspacePath(cwd, resolve(cwd, path)); if (existsSync(resolve(cwd, path)) && !lstatSync(resolve(cwd, path)).isFile()) throw new Error("not regular"); } catch { return `${task.id}: unsafe speculative output ${path}.`; }
+	}
+	return undefined;
+}
+
+function dependencyPinMatches(board: WorkLedger, pin: DependencyPin): boolean {
+	const upstream = board.tasks.find(task => task.id === pin.taskId);
+	if (!upstream || !publicationMatches(upstream)) return false;
+	const pub = upstream._artifactPublication!;
+	return pub.cwd === pin.cwd && pub.logicalCwd === pin.logicalCwd && pub.pathsHash === pin.pathsHash && pub.deliveryVersion === pin.deliveryVersion && pub.contractHash === pin.contractHash && pub.reportSha256 === pin.reportSha256
+		&& JSON.stringify(pub.artifacts) === JSON.stringify(pin.artifacts);
+}
+function stageAccepted(board: WorkLedger, candidate: WorkTask, upstream: WorkTask): boolean {
+	const gate = gateForSlice(board, upstream);
+	if (!gate || candidate.id === gate.id || candidate.gateId === gate.id || gate.gateTaskIds?.includes(candidate.id) || candidate._gateAggregateFor === gate.id) return true;
+	return gate.status === "done" && gateHasAcceptedProof(board, gate);
+}
+/** Shared launch/settlement interpretation. The review-target exception never waives other dependencies. */
+export function dependencyBlockers(board: WorkLedger, task: WorkTask, settle = false): string[] {
+	const blockers: string[] = [];
+	if (task._contractHash && readStaticTaskContract(board._runtime?.cwd ?? process.cwd()).hash !== task._contractHash) blockers.push("static_contract_drifted: restore the dispatch contract or explicitly replan; never silently accept under a different contract");
+	for (const edge of task.dependsOn) {
+		const id = dependencyId(edge), upstream = board.tasks.find(candidate => candidate.id === id);
+		if (!upstream) { blockers.push(`unknown dependency ${id}`); continue; }
+		const reviewTarget = task.parentTaskId === id && task.id === reviewerTaskId(id, board);
+		if (reviewTarget && !settle && ["reported", "reviewing", "done"].includes(upstream.status)) continue;
+		const weak = dependencyMode(edge) === "artifact_ready" && board._runtime?.enableArtifactReadyDep !== false;
+		if (weak && !settle) { if (!publicationMatches(upstream)) blockers.push(`artifact_ready ${id}: no fresh authenticated publication`); continue; }
+		if (upstream.status !== "done") blockers.push(`dependency ${id} is ${upstream.status}, not accepted`);
+		else if (!stageAccepted(board, task, upstream)) blockers.push(`dependency ${id}: phase gate is not accepted`);
+	}
+	if (settle) {
+		if (task._inputStale?.length) blockers.push(`upstream_fingerprint_drifted: ${task._inputStale.join(", ")}`);
+		for (const pin of task._dependencyPins ?? []) if (!dependencyPinMatches(board, pin)) blockers.push(`upstream_fingerprint_drifted: ${pin.taskId}`);
+		if ((task._dependencyPins?.length || task._dependencyPinHistory?.length) && !finishedDeliveryMatches(task)) blockers.push("current_delivery_artifact_drifted: the speculative output/report no longer matches its finished attempt; rerun authoring after a stale reset before accepting");
+	}
+	return blockers;
+}
+function captureDependencyPins(board: WorkLedger, task: WorkTask): void {
+	if (board._runtime?.enableArtifactReadyDep === false) return;
+	const pins = task.dependsOn.filter(dep => dependencyMode(dep) === "artifact_ready").map(dep => {
+		const upstream = board.tasks.find(candidate => candidate.id === dependencyId(dep))!;
+		if (!publicationMatches(upstream)) throw new Error(`${task.id}: artifact_ready publication drifted before dispatch (${upstream.id}).`);
+		const pub = upstream._artifactPublication!;
+		return { taskId: upstream.id, cwd: pub.cwd, logicalCwd: pub.logicalCwd, pathsHash: pub.pathsHash, deliveryVersion: pub.deliveryVersion, contractHash: pub.contractHash, reportSha256: pub.reportSha256, artifacts: structuredClone(pub.artifacts) };
+	});
+	if (pins.length) task._dependencyPins = pins;
+}
+
+/** Provenance-only invalidation. Never clear an executing/uncertain owner or a live associated reviewer. */
+export function reconcileSpeculativeInputs(board: WorkLedger): boolean {
+	let changed = false, again = true;
+	while (again) {
+		again = false;
+		for (const task of board.tasks) {
+			if (terminalWork(task.status) || !task._dependencyPins?.length) continue;
+			const ownDrift = task._finishedDelivery?.deliveryVersion === deliveryVersionOf(task) && !finishedDeliveryMatches(task);
+			const drifted = [...task._dependencyPins.filter(pin => !dependencyPinMatches(board, pin)).map(pin => pin.taskId), ...(ownDrift ? ["current_delivery_artifact_drifted"] : [])];
+			if (drifted.length && drifted.some(id => !task._inputStale?.includes(id))) {
+				task._inputStale = [...new Set([...(task._inputStale ?? []), ...drifted])];
+				task.evidence.push(`[UPSTREAM STALE] upstream_fingerprint_drifted: ${drifted.join(", ")}`);
+				changed = again = true;
+			}
+			if (!task._inputStale?.length || !["reported", "reviewing", "ready", "queued"].includes(task.status)) continue;
+			const reviewLive = board.tasks.some(review => review.parentTaskId === task.id && !terminalWork(review.status)
+				&& (review.status === "running" || review.status === "uncertain" || Boolean(review.runId || review.sessionId || review.dispatchedAt)));
+			if (reviewLive) continue;
+			// A publication is terminal harness evidence for the old writer; without it keep its identity.
+			if ((task.runId || task.sessionId || task.dispatchedAt) && task._finishedDelivery?.deliveryVersion !== deliveryVersionOf(task)) continue;
+			task._dependencyPinHistory = [...(task._dependencyPinHistory ?? []), { at: new Date().toISOString(), reason: "upstream_fingerprint_drifted", pins: structuredClone(task._dependencyPins) }];
+			task.reason = `upstream_fingerprint_drifted: ${task._inputStale.join(", ")}; rerun reversible authoring against a fresh publication`;
+			task.status = "ready"; task.retryCount = (task.retryCount ?? 0) + 1;
+			delete task.runId; delete task.sessionId; delete task.dispatchedAt; delete task._artifactPublication; delete task._pendingSettlement; delete task._finishedDelivery;
+			delete task.structuredEvidence; delete task.acceptanceAudit; delete task._dependencyPins; delete task._inputStale;
+			preserveManualDispatchOnReadyReturn(task);
+			changed = again = true;
+		}
+	}
+	if (changed) board.revision++;
+	return changed;
+}
+
+/** Reciprocal, unique, engine-owned Gate aliases. A malformed pair NEVER falls back to a new W-rev slot. */
+function gateForAggregate(board: WorkLedger, aggregate: WorkTask): WorkTask | undefined {
+	const candidates = board.tasks.filter(task => task.kind === "gate" && task.parentTaskId === aggregate.id);
+	if (!aggregate._gateAggregateFor && !candidates.length) return undefined;
+	const gate = board.tasks.find(task => task.id === aggregate._gateAggregateFor);
+	if (aggregate.role !== "parent" || isReviewTask(aggregate) || candidates.length !== 1 || gate !== candidates[0]
+		|| gate.role !== "cp" || gate.declaredReadOnly !== true || gate.writePaths.length || gate.retiredInto
+		|| board.tasks.filter(task => task.id === aggregate.id).length !== 1 || board.tasks.filter(task => task.id === gate.id).length !== 1
+		|| board.tasks.some(task => task.id === legacyReviewerTaskId(aggregate.id) && !task.retiredInto)) {
+		throw new Error(`${aggregate.id}: malformed/competing Phase Gate ownership; Williams must repair the reciprocal pair.`);
+	}
+	return gate;
+}
+export function gateForSlice(board: WorkLedger, slice: WorkTask): WorkTask | undefined {
+	if (slice.kind === "gate" || slice._gateAggregateFor) return undefined;
+	const explicit = slice.gateId ? board.tasks.find(task => task.id === slice.gateId && task.kind === "gate") : undefined;
+	const candidates = board.tasks.filter(task => task.kind === "gate" && task.gateTaskIds?.includes(slice.id) && task.status !== "cancelled" && task.status !== "superseded");
+	if (slice.gateId && !explicit) throw new Error(`${slice.id}: gateId does not identify a registered gate.`);
+	if (candidates.length > 1 || (explicit && !explicit.gateTaskIds?.includes(slice.id))) throw new Error(`${slice.id}: conflicting/incomplete Phase Gate membership.`);
+	const gate = explicit ?? candidates[0];
+	if (gate) {
+		const aggregate = board.tasks.find(task => task.id === gate.parentTaskId);
+		if (!aggregate || gateForAggregate(board, aggregate) !== gate) throw new Error(`${slice.id}: unowned Phase Gate.`);
+	}
+	return gate;
+}
+function gateHasAcceptedProof(board: WorkLedger, gate: WorkTask): boolean {
+	const aggregate = board.tasks.find(task => task.id === gate.parentTaskId);
+	// Historical accepted phases retain their frozen proof; later authorized phase edits are not drift.
+	// Reuse the accepted delivery/attempt proof rather than comparing current filesystem bytes.
+	return Boolean(aggregate && gateForAggregate(board, aggregate) === gate && aggregate.status === "done"
+		&& aggregate._gateManifestHash && hasValidReview(board, aggregate));
+}
+/** Bounded directory snapshots retain old legal directory scopes without silently hashing the whole repository. */
+function gateScopeFiles(cwd: string, paths: string[]): string[] {
+	const files = new Set<string>(); let bytes = 0;
+	const walk = (path: string, depth = 0): void => {
+		const full = resolve(cwd, path); assertWorkspacePath(cwd, full);
+		if (!existsSync(full)) { files.add(path); return; }
+		const stat = lstatSync(full);
+		if (stat.isSymbolicLink()) throw new Error(`Gate scope cannot traverse a symlink: ${path}`);
+		if (stat.isDirectory()) {
+			if (depth > 20) throw new Error("Gate scope nesting exceeds 20; declare exact files.");
+			for (const entry of readdirSync(full).sort()) {
+				if ([".git", "node_modules", ".pi-team"].includes(entry)) continue;
+				walk(`${path.replace(/\/$/, "")}/${entry}`, depth + 1);
+			}
+		} else if (stat.isFile()) {
+			bytes += stat.size; files.add(path);
+			if (files.size > 1000 || bytes > 64 * 1024 * 1024) throw new Error("Gate scope exceeds 1000 files/64 MiB; declare exact files.");
+		} else throw new Error(`Gate scope must contain regular files/directories: ${path}`);
+	};
+	for (const path of paths) walk(path);
+	return [...files].sort();
+}
+function gateManifestOf(board: WorkLedger, gate: WorkTask, epoch: number): GateManifest {
+	const cwd = gate._gateWorkspace ?? board._runtime?.cwd;
+	if (!cwd) throw new Error(`${gate.id}: missing authoritative Gate workspace.`);
+	const anchor = readStaticTaskContract(cwd);
+	if (!anchor.hash) throw new Error(`${gate.id}: ${anchor.error}`);
+	if (gate._contractHash && anchor.hash !== gate._contractHash) throw new Error(`${gate.id}: static task contract drifted after registration.`);
+	const ids = [...new Set([...(gate.gateTaskIds ?? []), ...dependencyIds(gate.dependsOn).filter(id => id !== gate.parentTaskId)])];
+	const members = ids.map(id => {
+		const task = board.tasks.find(candidate => candidate.id === id);
+		if (!task || task.status !== "done") throw new Error(`${gate.id}: bundled task ${id} is not accepted.`);
+		if (task.kind === "gate") {
+			if (!gateHasAcceptedProof(board, task)) throw new Error(`${gate.id}: predecessor gate ${id} has no valid PASS.`);
+			return { taskId: id, deliveryVersion: task.reviewedDeliveryVersion ?? "", contractHash: task._contractHash ?? "", acceptance: [], writePaths: [], deliverables: [], pathsHash: task._gateManifestHash ?? "", executions: [] };
+		}
+		const executionCwd = task.worktreePath ? resolve(task.worktreePath) : resolve(cwd);
+		const reads = task.readPaths.filter(path => { const rel = logicalTaskScopePath(task, path, cwd); return rel !== ".." && !rel.startsWith("../"); });
+		const ownedPaths = [...new Set([...(task.deliverables ?? []), ...task.writePaths.map(path => logicalTaskScopePath(task, path, cwd))])];
+		const scopePaths = [...new Set([...ownedPaths, ...reads.map(path => logicalTaskScopePath(task, path, cwd))])];
+		const repairs = board.tasks.filter(fix => fix.gateId === gate.id && fix.gateFixFor === id && fix.status === "done");
+		if (executionCwd !== resolve(cwd)) {
+			let merged = false;
+			const proof = task._worktreeCommitProof;
+			if (proof?.deliveryVersion === deliveryVersionOf(task) && proof.contractHash === taskContractDigest(task) && Boolean(task._finishedDelivery?.pathsHash)
+				&& proof.pathsHash === task._finishedDelivery?.pathsHash && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(proof.sha)) {
+				try {
+					const common = execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd, timeout: 4000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+					if (realpathSync(resolve(cwd, common)) === proof.commonDir) { execFileSync("git", ["merge-base", "--is-ancestor", proof.sha, "HEAD"], { cwd, timeout: 4000, stdio: "ignore" }); merged = true; }
+				} catch { /* Missing/stale/unmerged proof fails closed; retain existing source checks. */ }
+			}
+			// Branch ancestry alone proves neither terminal bytes nor a clean delivery. A copy/cherry-pick
+			// needs the still-present source to match the frozen attempt before scoped byte comparison.
+			if (!merged) {
+				if (!existsSync(executionCwd)) throw new Error(`${gate.id}: worktree source ${id} is unavailable and its delivery is not proven integrated; do not infer PASS.`);
+				if (!finishedDeliveryMatches(task)) throw new Error(`${gate.id}: worktree delivery ${id} no longer matches its frozen terminal bytes.`);
+				const owned = new Set([...gateScopeFiles(executionCwd, ownedPaths), ...gateScopeFiles(cwd, ownedPaths)]);
+				for (const path of owned) {
+					const integrated = resolve(cwd, path); assertWorkspacePath(cwd, integrated);
+					if (repairs.some(fix => primaryTaskWritePaths(fix, cwd).some(scope => scopeAllowsWrite(scope, integrated)))) continue;
+					const source = resolve(executionCwd, path); assertWorkspacePath(executionCwd, source);
+					const sourceHash = existsSync(source) ? digest(readFileSync(source)) : "MISSING";
+					const integratedHash = existsSync(integrated) ? digest(readFileSync(integrated)) : "MISSING";
+					if (sourceHash !== integratedHash) throw new Error(`${gate.id}: unintegrated worktree delivery ${id}:${path}.`);
+				}
+			}
+		}
+		const pathsHash = digest(JSON.stringify(gateScopeFiles(cwd, scopePaths).map(path => {
+			const full = resolve(cwd, path); assertWorkspacePath(cwd, full);
+			return [path, existsSync(full) ? digest(readFileSync(full)) : "MISSING"];
+		})));
+		return { taskId: id, deliveryVersion: deliveryVersionOf(task), contractHash: taskContractDigest(task), acceptance: [...task.acceptance], writePaths: primaryTaskWritePaths(task, cwd), deliverables: [...(task.deliverables ?? [])], pathsHash,
+			reportPath: task.structuredEvidence?.fullReportPath, role: task.role, cwd: executionCwd, dispatchedAt: task.dispatchedAt, executions: structuredClone(task.structuredEvidence?.executions ?? []) };
+	});
+	if (gate.gateCheckCommand) {
+		const normalized = gate.gateCheckCommand.trim();
+		const codeScopes = members.flatMap(member => member.writePaths).map(path => isAbsolute(scopeBase(path)) ? relative(cwd, scopeBase(path)) : scopeBase(path))
+			.filter(path => !/^(?:artifacts|logs|reports|docs)\//.test(path) && !/\.(?:md|mdx|rst|txt|csv)$/.test(path));
+		const latestCodeWrite = Math.max(0, ...gateScopeFiles(cwd, codeScopes).filter(path => existsSync(resolve(cwd, path))).map(path => statSync(resolve(cwd, path)).mtimeMs));
+		const eligible = members.some(member => {
+			const start = Date.parse(member.dispatchedAt ?? "");
+			if (!["ayton", "cameron"].includes(member.role ?? "") || member.cwd !== resolve(cwd) || !Number.isFinite(start) || start + 1 < latestCodeWrite) return false;
+			const matches = member.executions.filter(execution => executionMatchesCriterionCommand(normalized, execution.command));
+			return matches.length > 0 && matches.at(-1)!.exitCode === 0;
+		});
+		if (!eligible) throw new Error(`${gate.id}: gateCheckCommand needs an accepted integrated-workspace QA/build attempt started after the current code writes, with exact harness-observed exit 0 (${gate.gateCheckCommand}).`);
+	}
+	return { version: 1, gateId: gate.id, epoch, contractHash: anchor.hash, members, ...(gate._gateBaseSha ? { baseSha: gate._gateBaseSha } : {}), ...(gate.gateCheckCommand ? { checkCommand: gate.gateCheckCommand } : {}) };
+}
+export function gateReviewFingerprint(board: WorkLedger, aggregate: WorkTask): string | undefined {
+	const gate = gateForAggregate(board, aggregate);
+	if (!gate || !aggregate._gateEpoch) return undefined;
+	if (aggregate._gateManifestPath) {
+		const stat = lstatSync(aggregate._gateManifestPath);
+		if (!stat.isFile() || stat.isSymbolicLink() || !aggregate._gateManifestArtifactHash || digest(readFileSync(aggregate._gateManifestPath)) !== aggregate._gateManifestArtifactHash) throw new Error(`${gate.id}: persisted Gate manifest artifact drifted; never reuse its old PASS.`);
+	}
+	return digest(JSON.stringify(gateManifestOf(board, gate, aggregate._gateEpoch)));
+}
+
+/** Materialize only unleased ready Gates. A blocked Gate never silently rearms, even after targeted fixes. */
+export function refreshPhaseGates(board: WorkLedger): boolean {
+	let changed = false;
+	for (const gate of board.tasks.filter(task => task.kind === "gate")) {
+		const aggregate = board.tasks.find(task => task.id === gate.parentTaskId);
+		if (!aggregate || gateForAggregate(board, aggregate) !== gate) throw new Error(`${gate.id}: missing reciprocal aggregate.`);
+		if (gate.status !== "ready" && gate.status !== "queued") continue;
+		if (gate.runId || gate.sessionId || gate.dispatchedAt) continue;
+		if (dependencyIds(aggregate.dependsOn).some(id => board.tasks.find(task => task.id === id)?.status !== "done")) continue;
+		if (gate._gateAffectedTaskIds?.some(id => !board.tasks.some(task => task.gateId === gate.id && task.gateFixFor === id && task.status === "done"))) {
+			gate.reason = "Phase Gate is waiting for accepted targeted repair tasks for each affected slice"; continue;
+		}
+		try {
+			const epoch = aggregate._gateEpoch ?? 1;
+			let manifest = gateManifestOf(board, gate, epoch), hash = digest(JSON.stringify(manifest));
+			if (aggregate._gateManifestHash && aggregate._gateManifestHash !== hash) { manifest = gateManifestOf(board, gate, epoch + 1); hash = digest(JSON.stringify(manifest)); }
+			if (aggregate._gateManifestHash !== hash) {
+				delete aggregate._gateManifestPath; delete aggregate._gateManifestArtifactHash;
+				delete gate._gateManifestPath; delete gate._gateManifestArtifactHash;
+				aggregate._gateEpoch = manifest.epoch; aggregate._gateManifest = manifest; aggregate._gateManifestHash = hash;
+				aggregate._contractHash = manifest.contractHash; aggregate._contractPath = readStaticTaskContract(gate._gateWorkspace!).path;
+				aggregate.writePaths = [...new Set(manifest.members.flatMap(member => member.writePaths))];
+				aggregate.deliverables = [...new Set(manifest.members.flatMap(member => member.deliverables))];
+				aggregate.acceptance = [...gate.acceptance, ...manifest.members.flatMap(member => member.acceptance.map((criterion, index) => `[${member.taskId} AC${index + 1}] ${criterion}`))];
+				aggregate.structuredEvidence = { commands: manifest.members.flatMap(member => member.executions.map(execution => ({ command: execution.command, exitCode: execution.exitCode }))), artifacts: manifest.members.flatMap(member => member.deliverables), executions: manifest.members.flatMap(member => member.executions), sourceLength: 0, extractedAt: new Date().toISOString() };
+				aggregate.evidence = [`[GATE MANIFEST] epoch=${manifest.epoch} hash=${hash}`, ...manifest.members.map(member => `${member.taskId} delivery=${member.deliveryVersion} report=${member.reportPath ?? "manual/no harness report"} commands=${member.executions.map(execution => `${execution.command} => ${execution.exitCode}`).join("; ") || "none"}`)];
+				aggregate.status = "reported"; changed = true;
+			}
+			if (aggregate.status !== "reported") { aggregate.status = "reported"; changed = true; }
+			const reviewer = createReviewerTask(board, aggregate, "cp", hash);
+			reviewer.readPaths = [...new Set([...(reviewer.readPaths ?? []), ...aggregate.writePaths, ...manifest.members.flatMap(member => member.reportPath ? [member.reportPath] : []), aggregate._contractPath!])];
+			reviewer.dependsOn = [...new Set([aggregate.id, ...dependencyIds(aggregate.dependsOn)])];
+			reviewer._contractPath = aggregate._contractPath; reviewer._contractHash = manifest.contractHash;
+			reviewer._gateManifestHash = hash; reviewer._gateEpoch = manifest.epoch;
+		} catch (error) {
+			const reason = `Phase Gate not materializable: ${(error as Error).message}`;
+			if (gate.reason !== reason) { gate.reason = reason; changed = true; }
+		}
+	}
+	if (changed) board.revision++;
+	return changed;
+}
+
+/** Preserve object identity and immutable receipts/history while committing an all-or-nothing draft. */
+function commitLedgerDraft(board: WorkLedger, draft: WorkLedger): void {
+	const oldTasks = board.tasks, oldRequests = board.requests;
+	draft.requests = draft.requests.map((next, index) => { const prior = oldRequests[index]; if (!prior) return next; Object.assign(prior, next); return prior; });
+	const tasks = draft.tasks.map((next, index) => {
+		const prior = oldTasks[index]; if (!prior) return next;
+		for (const key of ["reviewHistory", "briefHistory"] as const) {
+			const before = prior[key]; const after = next[key];
+			if (before && after) (next as any)[key] = after.map((entry, pos) => JSON.stringify(before[pos]) === JSON.stringify(entry) ? before[pos] : entry);
+		}
+		for (const key of Object.keys(prior)) if (!(key in next)) delete (prior as any)[key];
+		Object.assign(prior, next); return prior;
+	});
+	if (board.reviewRecords && draft.reviewRecords) draft.reviewRecords = draft.reviewRecords.map((entry, index) => JSON.stringify(board.reviewRecords![index]) === JSON.stringify(entry) ? board.reviewRecords![index] : entry);
+	Object.assign(board, draft); board.tasks = tasks;
+}
+
+function normalizePhaseGraph(board: WorkLedger, cwd: string, newGateIds = new Set<string>()): void {
+	const gates = board.tasks.filter(task => task.kind === "gate");
+	const hasNewFeatures = gates.length > 0 || board.tasks.some(task => hasArtifactReadyDependencies(task));
+	if (hasNewFeatures) {
+		const anchor = readStaticTaskContract(cwd);
+		if (!anchor.hash) throw new Error(`New Gate/artifact_ready graphs require a valid .pi-team/TASK_CONTRACT.md: ${anchor.error}`);
+		if (!board._runtime) configureLedgerRuntime(board, { cwd });
+	}
+	for (const gate of gates) {
+		if (gate.role !== "cp" || gate.writePaths.length || gate.readMode === "snapshot") throw new Error(`${gate.id}: Gate must be strict read-only CP.`);
+		if (!gate.parentTaskId) {
+			if (!newGateIds.has(gate.id)) throw new Error(`${gate.id}: missing engine-owned aggregate; refusing inferred repair of an existing Gate.`);
+			const id = `W-gate-bundle-${gate.id.replace(/^W-/, "")}`;
+			if (board.tasks.some(task => task.id === id || task.id === legacyReviewerTaskId(id))) throw new Error(`${gate.id}: aggregate/canonical namespace collision.`);
+			const aggregate: WorkTask = { id, title: `Engine evidence aggregate for ${gate.id}`, role: "parent", kind: "work", requestIds: [...gate.requestIds],
+				dependsOn: [], readPaths: [], writePaths: [], acceptance: [...gate.acceptance], status: "planned", evidence: [],
+				_gateAggregateFor: gate.id, _gateWorkspace: resolve(cwd), reviewTier: "llm", autoAccept: false };
+			gate.parentTaskId = id; gate.declaredReadOnly = true; gate.reviewTier = "llm"; gate.autoAccept = false; gate.readMode = "strict";
+			gate._gateWorkspace = resolve(cwd); gate.gateTaskIds = gate.gateTaskIds ?? [];
+			const anchor = readStaticTaskContract(cwd); gate._contractHash = anchor.hash; gate._contractPath = anchor.path;
+			try { const sha = execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd, encoding: "utf8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] }).trim(); if (/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha)) gate._gateBaseSha = sha; } catch { /* Non-Git scopes still receive file/command provenance and semantic review. */ }
+			board.tasks.push(aggregate); board.revision++;
+		}
+		const aggregate = board.tasks.find(task => task.id === gate.parentTaskId);
+		if (!aggregate || gateForAggregate(board, aggregate) !== gate) throw new Error(`${gate.id}: malformed reciprocal aggregate.`);
+	}
+	for (const task of board.tasks) {
+		const speculative = speculativeTaskProblem(task, cwd);
+		if (speculative) throw new Error(speculative);
+		if ((task.gateId || hasArtifactReadyDependencies(task)) && !task._contractHash) { const anchor = readStaticTaskContract(cwd); task._contractHash = anchor.hash; task._contractPath = anchor.path; }
+		if (!task.gateId || task.kind === "gate" || task._gateAggregateFor) continue;
+		const gate = gates.find(candidate => candidate.id === task.gateId);
+		if (!gate) throw new Error(`${task.id}: gateId must reference an existing kind:gate task.`);
+		if (!gate.gateTaskIds?.includes(task.id)) {
+			const targetedRepair = gate.status === "blocked" && Boolean(task.gateFixFor && gate._gateAffectedTaskIds?.includes(task.gateFixFor))
+				&& (board.reviewRecords ?? []).some(record => record.reviewTaskId === gate.id && record.verdict === "REWORK" && !record.discarded && attemptAttributionOf(record) === gate.reviewAttemptId);
+			if (!targetedRepair && (terminalWork(gate.status) || gate.runId || gate.sessionId || gate.dispatchedAt)) throw new Error(`${gate.id}: cannot add membership to a terminal/live Gate.`);
+			gate.gateTaskIds = [...(gate.gateTaskIds ?? []), task.id]; board.revision++;
+		}
+		if (task.gateFixFor && !gate._gateAffectedTaskIds?.includes(task.gateFixFor)) throw new Error(`${task.id}: gateFixFor must identify an actual unresolved Gate defect.`);
+	}
+	for (const gate of gates) {
+		const ids = [...new Set(gate.gateTaskIds ?? [])];
+		if (!ids.length) throw new Error(`${gate.id}: Gate must aggregate at least one work slice.`);
+		const members = ids.map(id => {
+			const member = board.tasks.find(task => task.id === id);
+			if (!member || member.kind === "gate" || member._gateAggregateFor || isReviewTask(member)) throw new Error(`${gate.id}: invalid work slice ${id}.`);
+			if (member.gateId && member.gateId !== gate.id) throw new Error(`${id}: conflicting gateId membership.`);
+			if (!member.gateId) {
+				if (liveWork(member.status) || terminalWork(member.status)) throw new Error(`${id}: never retroactively bind live/accepted historical work; use an accepted dependency or register the Gate before dispatch.`);
+				member.gateId = gate.id; member._contractHash = gate._contractHash; member._contractPath = gate._contractPath;
+			}
+			if (!terminalWork(gate.status) && member.requestIds.some(requestId => board.requests.find(request => request.id === requestId)?.status !== "open")) throw new Error(`${gate.id}: historical closed-request work must be an accepted dependency, not a new bundled obligation.`);
+			return member;
+		});
+		if (!terminalWork(gate.status)) {
+			gate.gateTaskIds = ids;
+			const aggregate = board.tasks.find(task => task.id === gate.parentTaskId)!;
+			const extraDeps = dependencyIds(gate.dependsOn).filter(id => id !== aggregate.id && !ids.includes(id));
+			aggregate.dependsOn = [...new Set([...ids, ...extraDeps])];
+			gate.dependsOn = [aggregate.id, ...dependencyIds(aggregate.dependsOn)];
+			aggregate.readPaths = [...new Set(members.flatMap(member => member.readPaths))];
+		}
+	}
+	// Full transitive cycle check includes the synthetic target edge and optional integration/QA tasks.
+	const visiting = new Set<string>(), visited = new Set<string>();
+	const visit = (id: string) => {
+		if (visiting.has(id)) throw new Error(`Phase/dependency cycle involving ${id}.`);
+		if (visited.has(id)) return;
+		const task = board.tasks.find(candidate => candidate.id === id); if (!task) throw new Error(`Unknown dependency ${id}.`);
+		visiting.add(id); for (const dep of dependencyIds(task.dependsOn)) visit(dep); visiting.delete(id); visited.add(id);
+	};
+	for (const task of board.tasks) visit(task.id);
+	for (const task of board.tasks) if (task.gateId) gateForSlice(board, task);
+}
+
+/** Pending PASS is immutable history, not permission to ignore an unaccepted producer or drift. */
+export function reconcilePendingSettlements(board: WorkLedger, options?: { fingerprint?: (task: WorkTask) => string | undefined }): boolean {
+	let changed = false;
+	for (const task of board.tasks) {
+		const pending = task._pendingSettlement;
+		if (!pending || task.status !== "reported" || pending.deliveryVersion !== deliveryVersionOf(task) || dependencyBlockers(board, task, true).length) continue;
+		if (pending.kind === "deterministic") {
+			const completed = task._finishedDelivery?.deliveryVersion === deliveryVersionOf(task);
+			if (autoAcceptTask(board, task.id, task.evidence, { cleanExit: completed, deliveryVersion: pending.deliveryVersion, cwd: board._runtime?.cwd })) changed = true;
+		} else if (options?.fingerprint) {
+			const current = options.fingerprint(task), slots = canonicalReviewSlots(board, reviewerTaskId(task.id, board));
+			if (current === undefined || !pending.attemptId || !pending.fingerprint || slots.length !== 1
+				|| slots[0].reviewAttemptId !== pending.attemptId || slots[0].reviewFingerprint !== pending.fingerprint
+				|| current !== pending.fingerprint || !hasValidReview(board, task)) continue;
+			if (acceptanceAuditFailures(task).length) continue;
+			task.status = "done"; task.archivedAt = new Date().toISOString(); task.reason = "Pending independent PASS settled after upstream acceptance and fingerprint revalidation";
+			delete task._pendingSettlement; changed = true;
+		}
+	}
+	if (changed) { board.revision++; refreshPhaseGates(board); }
+	return changed;
+}
+
 export const terminalWork = (status: WorkStatus | RequestStatus): boolean => ["done", "cancelled", "superseded"].includes(status);
 
 /** 受入を否定している機械監査行を返す。 */
@@ -180,7 +761,7 @@ export function reviewHoldSinceMs(task: WorkTask, reviewer?: WorkTask): number {
  */
 export function isActiveReviewHold(board: WorkLedger, task: WorkTask, now = Date.now()): boolean {
 	if (task.status !== "reviewing") return false;
-	const reviewer = canonicalReviewSlots(board, reviewerTaskId(task.id))[0];
+	const reviewer = canonicalReviewSlots(board, reviewerTaskId(task.id, board))[0];
 	if (reviewer?.reviewAdvisory || reviewerCannotConclude(reviewer?.status)) return false;
 	const rev = reviewer!;
 	if (rev.status === "running" || rev.status === "uncertain" || rev.status === "reviewing" || rev.status === "reported") {
@@ -215,7 +796,7 @@ export function reclaimStaleReviews(board: WorkLedger, now = Date.now()): WorkTa
 	for (const task of board.tasks) {
 		if (task.status !== "reviewing") continue;
 		if (isActiveReviewHold(board, task, now)) continue;
-		const revId = reviewerTaskId(task.id);
+		const revId = reviewerTaskId(task.id, board);
 		const reviewer = board.tasks.find(t => t.id === revId);
 		const why = !reviewer
 			? `reviewer ${revId} missing`
@@ -403,7 +984,9 @@ export function parseTeamTaskId(prompt: string): string | undefined {
 }
 export interface TaskSpec {
 	id?: string; title: string; requestIds: string[]; role: string;
-	dependsOn: string[]; readPaths: string[]; writePaths: string[]; acceptance: string[];
+	dependsOn: TaskDep[]; readPaths: string[]; writePaths: string[]; acceptance: string[];
+	kind?: TaskKind; gateId?: string; gateTaskIds?: string[]; gateCheckCommand?: string; gateFixFor?: string;
+	artifactReadyReversible?: boolean;
 	/** v1.3.1: exact output paths this task owes. Each becomes a machine artifact: acceptance criterion and must be covered by writePaths. */
 	deliverables?: string[];
 	splitWaiverReason?: string;
@@ -523,6 +1106,14 @@ function splitProposalHint(spec: { title?: unknown; role?: unknown; writePaths?:
 	return `\n\nAuto-split proposal (copy-paste into team_tasks add):\n${JSON.stringify(proposal.tasks, null, 2)}\nWhy: ${proposal.reason}\nRegister the parts first, then set the integration task's dependsOn to their W-* ids.`;
 }
 export function addTasks(board: WorkLedger, values: unknown, cwd: string, options: AddTasksOptions = {}): WorkTask[] {
+	const draft = structuredClone(board);
+	const created = addTasksMutable(draft, values, cwd, options);
+	normalizePhaseGraph(draft, cwd, new Set(created.filter(task => task.kind === "gate").map(task => task.id)));
+	refreshPhaseGates(draft);
+	commitLedgerDraft(board, draft);
+	return created.map(task => board.tasks.find(current => current.id === task.id)!);
+}
+function addTasksMutable(board: WorkLedger, values: unknown, cwd: string, options: AddTasksOptions = {}): WorkTask[] {
 	if (!Array.isArray(values) || values.length === 0) throw new Error("tasks must be a nonempty array.");
 	let next = board.nextTask;
 	// Phase B 交付 2 + 两阶段 scouting: expand `autoSplit: true` coarse specs and `scouting: true` intent specs before validation.
@@ -530,6 +1121,14 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 	for (const raw of values) {
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid task object.");
 		const spec = raw as Record<string, unknown>;
+		if (Object.keys(spec).some(key => key.startsWith("_"))) throw new Error("Private engine materialization/provenance fields cannot be registered.");
+		if (typeof spec.id === "string" && spec.id.startsWith("W-gate-bundle-")) throw new Error("W-gate-bundle-* is reserved for engine-owned non-dispatchable aggregates.");
+		if (spec.kind !== undefined && spec.kind !== "work" && spec.kind !== "gate") throw new Error("kind must be work or gate.");
+		if (spec.kind === "gate") {
+			if (spec.parentTaskId || spec.gateId || spec.scouting || spec.autoSplit || spec.isolation === "worktree" || spec.readMode === "snapshot") throw new Error("A Gate cannot claim an external parent, scouting, snapshot or worktree isolation.");
+			if (spec.reviewTier !== undefined && spec.reviewTier !== "llm") throw new Error("A Gate requires blocking independent CP review; no none/advisory/deterministic waiver.");
+			expandedValues.push(spec); continue;
+		}
 		const wantsScouting = spec.scouting === true || spec.stage === "scouting";
 		if (wantsScouting) {
 			const targetId = spec.id === undefined ? `W-${next++}` : text(spec.id, "id");
@@ -538,7 +1137,7 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 			const title = text(spec.title, "title");
 			const rawReads = Array.isArray(spec.readPaths) ? spec.readPaths : [];
 			const rawWrites = Array.isArray(spec.writePaths) ? spec.writePaths : [];
-			const baseDeps = Array.isArray(spec.dependsOn) ? spec.dependsOn.map(String) : [];
+			const baseDeps = parseDependencies(spec.dependsOn);
 			expandedValues.push({
 				id: scoutId,
 				title: `Scout exact files for: ${title}`,
@@ -575,7 +1174,7 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 			if (proposal && proposal.tasks.length >= 3) {
 				const partSpecs = proposal.tasks.slice(0, -1);
 				const integrationSpec = proposal.tasks[proposal.tasks.length - 1]!;
-				const baseDeps = Array.isArray(spec.dependsOn) ? spec.dependsOn.map(String) : [];
+				const baseDeps = parseDependencies(spec.dependsOn);
 				const partIds: string[] = [];
 				for (const part of partSpecs) {
 					const partId = `W-${next++}`;
@@ -618,6 +1217,8 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 		if (spec.reviewTier !== undefined && (typeof spec.reviewTier !== "string" || !["deterministic", "llm", "none", "advisory"].includes(spec.reviewTier))) throw new Error(`${id}: reviewTier must be deterministic, llm, none or advisory.`);
 		if (spec.autoAccept !== undefined && typeof spec.autoAccept !== "boolean") throw new Error(`${id}: autoAccept must be a boolean.`);
 		if (!["cp", "booker", "bridges", "ayton", "cameron", "parent"].includes(role)) throw new Error(`${id}: Unknown role "${role}". Valid roles: cp, booker, bridges, ayton, cameron, parent.`);
+		if (spec.artifactReadyReversible !== undefined && typeof spec.artifactReadyReversible !== "boolean") throw new Error(`${id}: artifactReadyReversible must be boolean.`);
+		if (spec.kind === "gate" && (role !== "cp" || id.startsWith("W-rev-") || spec.reviewerRole && spec.reviewerRole !== "cp")) throw new Error(`${id}: Gate must be a distinct cp task, not a W-rev alias.`);
 		const rawWritePaths = spec.writePaths;
 		const isolation = spec.isolation === "worktree" ? "worktree" : undefined;
 		const declaredReadOnly = typeof spec.declaredReadOnly === "boolean" ? spec.declaredReadOnly : (spec.mode === "analysis");
@@ -666,7 +1267,8 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 		}
 		const splitSpec = { title, role, writePaths, acceptance };
 		const isGranularityExempt =
-			id.startsWith("W-rev-")
+			spec.kind === "gate"
+			|| id.startsWith("W-rev-")
 			|| Boolean(spec.parentTaskId)
 			|| role === "parent"
 			|| Boolean(splitWaiverReason)
@@ -705,9 +1307,16 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 		const stage = spec.stage === "draft" ? "draft" : "publish";
 		const initialStatus = stage === "draft" ? "planned" : (spec.status === "queued" ? "queued" : "ready");
 		return { id, title, requestIds: strings(spec.requestIds, "requestIds", true), role,
-			dependsOn: strings(spec.dependsOn, "dependsOn"), readPaths, writePaths, acceptance,
+			dependsOn: parseDependencies(spec.dependsOn), readPaths, writePaths, acceptance,
 			...(deliverables.length ? { deliverables } : {}),
 			status: initialStatus as WorkStatus, evidence: [],
+			...(spec.kind ? { kind: spec.kind as TaskKind } : {}),
+			...(typeof spec.gateId === "string" ? { gateId: spec.gateId.trim() } : {}),
+			...(typeof spec.gateFixFor === "string" ? { gateFixFor: spec.gateFixFor.trim() } : {}),
+			...(spec.gateTaskIds !== undefined ? { gateTaskIds: strings(spec.gateTaskIds, "gateTaskIds") } : {}),
+			...(typeof spec.gateCheckCommand === "string" ? { gateCheckCommand: spec.gateCheckCommand.trim() } : {}),
+			...(typeof spec.artifactReadyReversible === "boolean" ? { artifactReadyReversible: spec.artifactReadyReversible } : {}),
+			...(spec.kind === "gate" ? { _gateWorkspace: resolve(cwd) } : {}),
 			...(readMode ? { readMode } : {}),
 			...(options.manualDispatch ? {
 				manualDispatch: true,
@@ -769,7 +1378,7 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 				: " No open requests currently exist.";
 			throw new Error(`${task.id}: requestIds must reference open requests. Rejected IDs: ${detail}.${openHint} Fix: remove closed/unknown IDs from requestIds and retry team_tasks add.`);
 		}
-		const missingDeps = task.dependsOn.filter(id => !all.some(t => t.id === id));
+		const missingDeps = dependencyIds(task.dependsOn).filter(id => !all.some(t => t.id === id));
 		if (missingDeps.length) {
 			throw new Error(`${task.id}: unknown dependency (${missingDeps.join(", ")}). Fix: register dependency tasks first or remove non-existent IDs from dependsOn.`);
 		}
@@ -781,7 +1390,7 @@ export function addTasks(board: WorkLedger, values: unknown, cwd: string, option
 	const visit = (id: string) => {
 		if (visiting.has(id)) throw new Error(`Dependency cycle detected involving ${id}. Fix: break the circular dependsOn chain.`);
 		if (visited.has(id)) return;
-		visiting.add(id); for (const dep of all.find(t => t.id === id)!.dependsOn) visit(dep);
+		visiting.add(id); for (const dep of dependencyIds(all.find(t => t.id === id)!.dependsOn)) visit(dep);
 		visiting.delete(id); visited.add(id);
 	};
 	for (const task of all) visit(task.id);
@@ -806,9 +1415,11 @@ export function addBacklog(board: WorkLedger, titles: string[]): void {
 export function overlap(a: string, b: string): boolean {
 	return scopeOverlap(a, b);
 }
-export function reviewerTaskId(workerTaskId: string): string {
-	const clean = workerTaskId.replace(/^W-/, "");
-	return `W-rev-${clean}`;
+function legacyReviewerTaskId(workerTaskId: string): string { return `W-rev-${workerTaskId.replace(/^W-/, "")}`; }
+export function reviewerTaskId(workerTaskId: string, board?: WorkLedger): string {
+	const target = board?.tasks.find(task => task.id === workerTaskId);
+	const gate = target && board ? gateForAggregate(board, target) : undefined;
+	return gate?.id ?? legacyReviewerTaskId(workerTaskId);
 }
 
 /**
@@ -978,6 +1589,13 @@ export function retireDuplicateReviewSlots(board: WorkLedger, canonicalId: strin
  */
 export function reviewDispatchOwnershipProblem(board: WorkLedger, task: WorkTask): string | undefined {
 	if (!isReviewTask(task)) return undefined;
+	if (task.kind === "gate") {
+		const aggregate = board.tasks.find(candidate => candidate.id === task.parentTaskId);
+		try {
+			if (!aggregate?._gateManifest || gateReviewFingerprint(board, aggregate) !== aggregate._gateManifestHash
+				|| task.reviewedDeliveryVersion !== deliveryVersionOf(aggregate) || task.reviewFingerprint !== aggregate._gateManifestHash) return `${task.id}: Gate requires a fresh current manifest and bound review before dispatch.`;
+		} catch (error) { return `${task.id}: Gate dispatch blocked: ${(error as Error).message}`; }
+	}
 	if (task.retiredInto) {
 		return `${task.id}: this slot is a retired duplicate (tombstone of ${task.retiredInto}); its task, evidence, history and receipts are retained but it is never executable. Dispatch the canonical slot instead.`;
 	}
@@ -1026,12 +1644,12 @@ export function autoWorktreeEligible(task: WorkTask, blockers: readonly WorkTask
 		&& !blockers.some(other => sharedResourcesConflict(task, other));
 }
 
-export function taskConflict(a: WorkTask, b: WorkTask): boolean {
+export function taskConflict(a: WorkTask, b: WorkTask, board?: WorkLedger): boolean {
 	// 1. Shared exclusive external resources (ports, DBs, physical devices) MUST ALWAYS conflict, even for reviewer pairs!
 	if (sharedResourcesConflict(a, b)) return true;
 
 	// 2. Reviewer relationship is exempt from filesystem conflict (reviewer inspects worker's output files)
-	if (a.parentTaskId === b.id || a.id === reviewerTaskId(b.id) || b.parentTaskId === a.id || b.id === reviewerTaskId(a.id)) return false;
+	if (a.parentTaskId === b.id || a.id === reviewerTaskId(b.id, board) || b.parentTaskId === a.id || b.id === reviewerTaskId(a.id, board)) return false;
 
 	// Snapshot-read relaxation: a read-only task that does not need the writer's uncommitted output may run
 	// concurrently with a writer. Only sharedResources still conflict (checked above).
@@ -1042,8 +1660,10 @@ export function taskConflict(a: WorkTask, b: WorkTask): boolean {
 	// 3. Worktree isolation validation:
 	const aClaimsWt = a.isolation === "worktree";
 	const bClaimsWt = b.isolation === "worktree";
-	const aValidWt = hasValidWorktree(a);
-	const bValidWt = hasValidWorktree(b);
+	// Hosted cannot select another cwd: metadata claiming separate worktrees provides no isolation.
+	const worktreeSupported = board?._runtime?.worktree !== false || (a.executionTransport === "native" && b.executionTransport === "native");
+	const aValidWt = worktreeSupported && hasValidWorktree(a);
+	const bValidWt = worktreeSupported && hasValidWorktree(b);
 
 	// Fail-Closed: If either task claims worktree isolation but lacks a valid verified worktreePath:
 	// A writer task without a verified worktree directory CANNOT be assumed isolated.
@@ -1083,30 +1703,28 @@ export function taskConflict(a: WorkTask, b: WorkTask): boolean {
 	// Write-write and write-read scope conflicts (including directory-wide dir/ write coverage)
 	return scopePathsConflict(a, b);
 }
-/** A reviewing worker has stopped writing; strict read-only candidates may inspect its delivery.
- * External resources and candidates with writer capability are never relaxed by this rule.
+/** A reviewing worker has stopped writing; read-only work and authenticated file-only weak readers may inspect it.
+ * Never relax external resources, an active/uncertain writer, or overlapping output scopes.
  */
 export function reviewingReadAllowed(candidate: WorkTask, holder: WorkTask): boolean {
-	return holder.status === "reviewing" && candidate.writePaths.length === 0
-		&& !isWriterTask(candidate) && !sharedResourcesConflict(candidate, holder);
+	if (holder.status !== "reviewing" || sharedResourcesConflict(candidate, holder)) return false;
+	if (candidate.writePaths.length === 0 && !isWriterTask(candidate)) return true;
+	return candidate.dependsOn.some(dep => dependencyMode(dep) === "artifact_ready" && dependencyId(dep) === holder.id)
+		&& holder._finishedDelivery?.deliveryVersion === deliveryVersionOf(holder) && publicationMatches(holder)
+		&& !speculativeTaskProblem(candidate, holder._artifactPublication!.logicalCwd)
+		&& !scopePathsConflict({ ...candidate, readPaths: [] }, { ...holder, readPaths: [] });
 }
 export function readyTasks(board: WorkLedger, now = Date.now()): WorkTask[] {
 	return board.tasks.filter(task => (task.status === "ready" || task.status === "queued")
 		&& !reviewDispatchOwnershipProblem(board, task)
-		&& task.dependsOn.every(id => {
-			const dep = board.tasks.find(t => t.id === id);
-			if (!dep) return false;
-			if (task.parentTaskId === dep.id || task.id === reviewerTaskId(dep.id)) {
-				return dep.status === "reported" || dep.status === "reviewing" || dep.status === "done";
-			}
-			return dep.status === "done";
-		})
+		&& !task._gateAggregateFor
+		&& dependencyBlockers(board, task).length === 0
 		&& !board.tasks.some(other => other.id !== task.id
-			&& !(task.parentTaskId === other.id || task.id === reviewerTaskId(other.id))
+			&& !(task.parentTaskId === other.id || task.id === reviewerTaskId(other.id, board))
 			&& scopeBlockingLive(board, other, now)
-			&& taskConflict(task, other)
+			&& taskConflict(task, other, board)
 			// Reviewing workers have stopped writing: allow ready tasks with DIFFERENT verified worktree to proceed.
-			&& !(other.status === "reviewing" && hasValidWorktree(task) && hasValidWorktree(other)
+			&& !(board._runtime?.worktree !== false && other.status === "reviewing" && hasValidWorktree(task) && hasValidWorktree(other)
 				&& task.worktreePath !== other.worktreePath && !sharedResourcesConflict(task, other))
 			&& !reviewingReadAllowed(task, other)));
 }
@@ -1118,7 +1736,7 @@ export function dispatchBatch(board: WorkLedger, _slots = Infinity, eligible: (t
 		// automatic tasks in the same board keep dispatching; the hold never pauses the scheduler.
 		if (task.manualDispatch) continue;
 		if (task.role === "parent" || !eligible(task)) continue;
-		if (!selected.some(other => taskConflict(task, other))) selected.push(task);
+		if (!selected.some(other => taskConflict(task, other, board))) selected.push(task);
 	}
 	return selected;
 }
@@ -1168,7 +1786,8 @@ export function markDispatched(board: WorkLedger, id: string, role: string, runI
 	const task = board.tasks.find(t => t.id === id);
 	const ownershipProblem = task ? reviewDispatchOwnershipProblem(board, task) : undefined;
 	if (ownershipProblem) throw new Error(ownershipProblem);
-	if (!task || !readyTasks(board).includes(task)) throw new Error(`${id}: task is not ready (status, dependency, or scope conflict).`);
+	if (!task || task._gateAggregateFor || !readyTasks(board).includes(task)) throw new Error(`${id}: task is not ready (status, dependency, or scope conflict).`);
+	captureDependencyPins(board, task);
 	// Batch 3 §1c: fail-closed dispatch-time re-check. Amendments before this batch landed predate the
 	// registration gate, so the destructive evidence contract is re-verified at the dispatch boundary.
 	const dispatchDestructiveProblem = destructiveOpEvidenceProblem(task);
@@ -1183,6 +1802,10 @@ export function markDispatched(board: WorkLedger, id: string, role: string, runI
 	// satisfy attempt N's criteria without the command ever running again.
 	delete task.structuredEvidence;
 	delete task.acceptanceAudit;
+	delete task._worktreeCommitProof;
+	delete task._finishedDelivery;
+	delete task._artifactPublication;
+	delete task._pendingSettlement;
 	// An explicit dispatch consumes the manual hold atomically with the reservation; nothing about the
 	// reservation is left for the daemon to re-launch. The durable origin is recorded in evidence first
 	// so a later rework return-to-ready can restore the hold (Batch 1 §1.4).
@@ -1210,18 +1833,36 @@ export function observeTask(board: WorkLedger, runId: string | undefined, sessio
 function currentBlockingReviews(board: WorkLedger, task: WorkTask): WorkTask[] {
 	const version = deliveryVersionOf(task);
 	return board.tasks.filter(review => isReviewTask(review) && !review.reviewAdvisory && !review.retiredInto
-		&& (review.parentTaskId === task.id || review.id === reviewerTaskId(task.id))
+		&& (review.parentTaskId === task.id || review.id === reviewerTaskId(task.id, board))
 		&& (!review.reviewedDeliveryVersion || review.reviewedDeliveryVersion === version));
 }
 
 function hasBlockingReviewObligation(board: WorkLedger, task: WorkTask, reviews: readonly WorkTask[]): boolean {
 	const version = deliveryVersionOf(task);
-	return decideReviewPolicy(task.role, task).requireIndependentReview || reviews.length > 0
+	return decideReviewPolicy(task.role, task, board).requireIndependentReview || reviews.length > 0
 		|| reviewRecordsOf(board).some(record => record.workerTaskId === task.id && !record.advisory && !record.discarded
 			&& (record.deliveryVersion === version || record.observedDeliveryVersion === version));
 }
 
 export function updateTask(board: WorkLedger, raw: Record<string, unknown>): void {
+	if (Object.keys(raw).some(key => key.startsWith("_"))) throw new Error("Private engine/provenance fields cannot be manually updated.");
+	const original = board.tasks.find(task => task.id === raw.id);
+	if (original?._gateAggregateFor) throw new Error(`${original.id}: engine-owned aggregate is non-dispatchable and cannot be manually accepted/reopened/cancelled.`);
+	if (original?.kind === "gate" && !terminalWork(original.status) && (original.runId || original.sessionId || original.dispatchedAt)
+		&& !(raw.status === "blocked" && raw.childStopped === true)) throw new Error(`${original.id}: reconcile the live/unresolved Gate owner before manual control.`);
+	if (original?.kind === "gate" && raw.status === "done" && !gateHasAcceptedProof(board, original)) throw new Error(`${original.id}: Phase Gate requires its current independent CP PASS; reason cannot waive it.`);
+	const draft = structuredClone(board);
+	updateTaskMutable(draft, raw);
+	const gate = draft.tasks.find(task => task.id === raw.id);
+	if (gate?.kind === "gate" && (gate.status === "cancelled" || gate.status === "superseded")) {
+		const aggregate = draft.tasks.find(task => task.id === gate.parentTaskId)!;
+		if (!terminalWork(aggregate.status)) { aggregate.status = gate.status; aggregate.reason = `Gate explicitly ${gate.status}: ${gate.reason}`; aggregate.archivedAt = gate.archivedAt; }
+	}
+	reconcileSpeculativeInputs(draft);
+	refreshPhaseGates(draft);
+	commitLedgerDraft(board, draft);
+}
+function updateTaskMutable(board: WorkLedger, raw: Record<string, unknown>): void {
 	const task = board.tasks.find(t => t.id === raw.id);
 	if (!task) throw new Error(`Unknown task id: ${String(raw.id)}. Call team_tasks action="list" to check valid task IDs.`);
 	if (task.status === "done" && raw.status === "done") {
@@ -1233,9 +1874,9 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 	const status = text(raw.status, "status") as WorkStatus;
 	if (!["ready", "queued", "done", "blocked", "cancelled", "superseded", "reviewing", "failed"].includes(status)) throw new Error(`${task.id}: update status must be ready/queued/done/blocked/cancelled/superseded/reviewing/failed (received: ${String(raw.status)}).`);
 	if (task.status === "reviewing" && !(raw.childStopped === true && status === "blocked")) {
-		const rev = board.tasks.find(t => t.id === reviewerTaskId(task.id) || (t.parentTaskId === task.id && !terminalWork(t.status)));
-		const revDesc = rev ? `${rev.id} (role=${rev.role}, status=${rev.status})` : reviewerTaskId(task.id);
-		throw new Error(`${task.id} (status=reviewing): Worker child has already delivered and is awaiting independent review by ${revDesc}. Do NOT call get_subagent_result on the worker or manually mark ${task.id} done. Fix: dispatch/await reviewer ${rev?.id ?? reviewerTaskId(task.id)}; once it finishes with PASS/REWORK, ${task.id} settles automatically.`);
+		const rev = board.tasks.find(t => t.id === reviewerTaskId(task.id, board) || (t.parentTaskId === task.id && !terminalWork(t.status)));
+		const revDesc = rev ? `${rev.id} (role=${rev.role}, status=${rev.status})` : reviewerTaskId(task.id, board);
+		throw new Error(`${task.id} (status=reviewing): Worker child has already delivered and is awaiting independent review by ${revDesc}. Do NOT call get_subagent_result on the worker or manually mark ${task.id} done. Fix: dispatch/await reviewer ${rev?.id ?? reviewerTaskId(task.id, board)}; once it finishes with PASS/REWORK, ${task.id} settles automatically.`);
 	}
 	if (liveWork(task.status) && !(raw.childStopped === true && status === "blocked")) throw new Error(`${task.id} (status=${task.status}, sessionId=${task.sessionId ?? "none"}): Child may still be live. Retrieve/reconcile a terminal result via get_subagent_result, or explicitly verify childStopped: true with evidence and set status="blocked" before retrying; do not duplicate writes.`);
 	const blockingReviews = isReviewTask(task) ? [] : currentBlockingReviews(board, task);
@@ -1248,19 +1889,15 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 		if (activeReview) throw new Error(`${task.id}: Cannot accept while current blocking reviewer ${activeReview.id} (status=${activeReview.status}, runId=${activeReview.runId ?? "none"}, sessionId=${activeReview.sessionId ?? "none"}) owns an active or unresolved attempt. Reconcile its terminal receipt first; a reason cannot waive live review ownership.`);
 	}
 	const requiresReviewWaiver = status === "done" && !isReviewTask(task)
-		&& hasBlockingReviewObligation(board, task, blockingReviews) && !hasValidReview(board, task);
+		&& hasBlockingReviewObligation(board, task, blockingReviews) && (!hasValidReview(board, task) || task._pendingSettlement?.kind === "review");
 	if (requiresReviewWaiver && (typeof raw.reason !== "string" || !raw.reason.trim())) {
 		throw new Error(`${task.id}: blocking review requires a valid PASS for the current delivery or a nonempty reason explicitly waiving review. The waiver is recorded in evidence; live leases, active review holds and machine FAIL audits cannot be waived.`);
 	}
 	const evidence = strings(raw.evidence, "evidence", true), reason = text(raw.reason, "reason");
 	if (status === "ready" && task.status === "planned") throw new Error(`${task.id} (status=planned): Decompose the planned task with add (role=cp/booker/bridges/ayton/cameron), then supersede ${task.id} using status="superseded" and replacementIds.`);
 	if (status === "done") {
-		const unfinished = task.dependsOn
-			.map(id => ({ id, dep: board.tasks.find(t => t.id === id) }))
-			.filter(x => x.dep?.status !== "done");
-		if (unfinished.length) {
-			throw new Error(`${task.id}: Cannot accept a task with unfinished dependencies: ${unfinished.map(x => `${x.id}(${x.dep?.status ?? "missing"})`).join(", ")}. Complete/accept those dependencies first.`);
-		}
+		const unfinished = dependencyBlockers(board, task, true);
+		if (unfinished.length) throw new Error(`${task.id}: Cannot accept a task with unfinished dependencies or drifted inputs: ${unfinished.join("; ")}. Complete/accept those dependencies first.`);
 		// v1.3.1 Stage 2 evidence-driven acceptance gate: when this delivery's machine audit records
 		// a FAIL verdict, accepting done would certify machine evidence that contradicts it. The audit
 		// is computed at delivery ingestion from harness-observed facts, so a FAIL is never provisional
@@ -1336,7 +1973,7 @@ export function updateTask(board: WorkLedger, raw: Record<string, unknown>): voi
 	if (terminalWork(status) && !task.id.startsWith("W-rev-") && !task.parentTaskId) {
 		for (const rev of board.tasks) {
 			if (terminalWork(rev.status) || liveWork(rev.status)) continue;
-			const isLinkedRev = (rev.parentTaskId === task.id) || (rev.id === reviewerTaskId(task.id));
+			const isLinkedRev = (rev.parentTaskId === task.id) || (rev.id === reviewerTaskId(task.id, board));
 			if (!isLinkedRev) continue;
 			rev.status = "cancelled";
 			rev.reason = `Auto-cancelled: target worker ${task.id} transitioned to ${status}.`;
@@ -1397,7 +2034,10 @@ export function archivePrompt(board: WorkLedger): string {
 }
 export function completionBlockers(board: WorkLedger): string[] {
 	return [...board.requests.filter(r => r.kind === "user" && r.status === "open").map(r => `${r.id}: unresolved user request`),
-		...board.tasks.filter(t => !terminalWork(t.status)).map(t => `${t.id}: ${t.status} ${t.title}`)];
+		...board.tasks.filter(t => !terminalWork(t.status)).map(t => `${t.id}: ${t.status} ${t.title}`),
+		...board.tasks.filter(t => t.kind === "gate" && t.requestIds.some(id => board.requests.find(r => r.id === id)?.status === "open")
+			&& (t.status !== "done" || !gateHasAcceptedProof(board, t)))
+			.map(t => `${t.id}: Phase Gate has no current accepted PASS (cancellation/supersession is not review proof)`)];
 }
 // Batch 2 §2.3: open Q-* requests with ZERO non-terminal covering tasks. The old `unassigned` warning
 // only fired when the ENTIRE board had zero tasks — the parent could obsess over one chain and silently
@@ -1616,7 +2256,7 @@ export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatc
 	const actionableReported = openTasks.filter(t => {
 		if (t.status !== "reported") return false;
 		if (isReviewTask(t)) return true;
-		const rev = openTasks.find(r => r.id === reviewerTaskId(t.id) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
+		const rev = openTasks.find(r => r.id === reviewerTaskId(t.id, board) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
 		return !(rev && !rev.reviewAdvisory && (rev.status === "ready" || rev.status === "running" || rev.status === "queued"));
 	});
 	const blockers = openTasks.filter(t => t.status === "blocked" || t.status === "uncertain" || t.status === "failed");
@@ -1726,18 +2366,16 @@ export function hasMachineAssertions(task: WorkTask): boolean {
 	return task.acceptance.every(a => isMachineAssertion(a));
 }
 
-export function isDeterministic(task: WorkTask): boolean {
-	// A task is deterministic ONLY if:
-	// 1. reviewTier is explicitly set to "deterministic" AND autoAccept is true
-	// 2. Contains ONLY tangible machine-checkable assertions in acceptance!
-	// Hybrid or semantic deliverables MUST route to Reviewer!
-	return task.reviewTier === "deterministic" && task.autoAccept === true && hasMachineAssertions(task);
+export function isDeterministic(task: WorkTask, board?: WorkLedger): boolean {
+	// One policy SSOT: legacy explicit deterministic or a validated Gate's machine-only slice.
+	// Explicit blocking review, hybrid AC and missing board membership cannot silently self-settle.
+	return task.autoAccept === true && hasMachineAssertions(task) && decideReviewPolicy(task.role, task, board).automaticSettlement;
 }
 
 /** Compatibility wrapper over the review-policy SSOT; settlement still enforces delivery/evidence guards. */
-export function isReviewExempt(task: WorkTask): boolean {
+export function isReviewExempt(task: WorkTask, board?: WorkLedger): boolean {
 	if (isReviewTask(task)) return false;
-	const policy = decideReviewPolicy(task.role, task);
+	const policy = decideReviewPolicy(task.role, task, board);
 	return !policy.spawnReviewerOnDelivery && !policy.automaticSettlement;
 }
 
@@ -1950,19 +2588,18 @@ export function autoAcceptTask(
 	if (!task || isReviewTask(task) || !["booker", "bridges", "ayton", "cameron"].includes(task.role)) return false;
 	// An explicit review request always wins over any automatic route.
 	if (task.autoAccept === false || task.reviewerRole?.trim() || task.reviewTier === "llm") return false;
-	if (!isDeterministic(task)) return false;
+	if (!isDeterministic(task, board)) return false;
 	// 1. Must have reached a completed terminal state (reported), never running/ready/etc.
 	if (task.status !== "reported") return false;
 	// 2. Fence a late report from an older delivery of the same task.
 	const version = deliveryVersionOf(task);
 	if (options?.deliveryVersion !== undefined && options.deliveryVersion !== version) return false;
-	if (board.tasks.some(t => (t.parentTaskId === task.id || t.id === reviewerTaskId(task.id))
+	if (board.tasks.some(t => (t.parentTaskId === task.id || t.id === reviewerTaskId(task.id, board))
 		&& (t.reviewedDeliveryVersion === version || (!t.reviewedDeliveryVersion && !terminalWork(t.status))))) return false;
 	if ((board.reviewRecords ?? []).some(record => record.workerTaskId === task.id && !record.discarded && record.verdict !== "STALE"
 		&& record.deliveryVersion === version)) return false;
 	// 3. Settlement must respect the same dependency invariant as an explicit done update.
-	const unfinished = task.dependsOn.filter(id => board.tasks.find(t => t.id === id)?.status !== "done");
-	if (unfinished.length) return false;
+	// Dependency settlement is evaluated after machine audit, so pending is never confused with a failed assertion.
 	// 4. cleanExit MUST be explicitly true. Undefined, false, or missing fails closed immediately.
 	if (options?.cleanExit !== true) return false;
 	if (!Array.isArray(evidence) || !evidence.every(e => typeof e === "string")) return false;
@@ -1983,6 +2620,14 @@ export function autoAcceptTask(
 		return false;
 	}
 
+	const pending = dependencyBlockers(board, task, true);
+	if (pending.length) {
+		task.acceptanceAudit = acceptanceAuditLines(verdicts);
+		task._pendingSettlement = { kind: "deterministic", deliveryVersion: version };
+		task.reason = `Machine assertions passed; settlement waits for accepted inputs: ${pending.join("; ")}`;
+		return false;
+	}
+	delete task._pendingSettlement;
 	task.status = "done";
 	// Validate against the full evidence above, but never re-inject its unbounded prose into the ledger.
 	task.evidence = evidence.map(line => line.slice(0, REPORT_INLINE_CLIP));
@@ -1993,6 +2638,7 @@ export function autoAcceptTask(
 	task.reason = "Deterministic auto-acceptance verified by machine assertions (criterion-bound, harness-observed)";
 	task.archivedAt = new Date().toISOString();
 	board.revision++;
+	refreshPhaseGates(board);
 	return true;
 }
 
@@ -2263,7 +2909,8 @@ export function createReviewerTask(board: WorkLedger, workerTask: WorkTask, revi
 	if (isReviewTask(workerTask)) {
 		throw new Error(`Cannot open a review of ${workerTask.id}: it is itself a review task (parent=${workerTask.parentTaskId ?? "none"}). A verdict is never the deliverable of another verdict. Fix: review the worker task ${workerTask.parentTaskId ?? "that owns this review"} instead, or register a bounded parent task for meta-review.`);
 	}
-	const revId = reviewerTaskId(workerTask.id);
+	const revId = reviewerTaskId(workerTask.id, board);
+	if (workerTask._gateAggregateFor && board.tasks.find(task => task.id === revId)?.status === "done") throw new Error(`${revId}: accepted Gate history is immutable; register a follow-up Gate instead of reopening it.`);
 	const version = deliveryVersionOf(workerTask);
 	const role = reviewerRole || "cp";
 	// D5: fully closed legacy duplicates. The ownership guard refuses EVERY duplicate id regardless of terminal
@@ -2400,6 +3047,18 @@ export function createReviewerTask(board: WorkLedger, workerTask: WorkTask, revi
 	};
 	if (reusable) {
 		const slot = board.tasks.indexOf(reusable);
+		if (reusable.kind === "gate") {
+			// A recycled reviewer epoch is still the SAME first-class Gate, not a generic W-rev task.
+			// Preserve phase ownership/contract/member metadata and its original (unexpanded) AC.
+			const next: WorkTask = { ...reviewTask, kind: "gate", title: reusable.title, acceptance: [...reusable.acceptance], readMode: "strict",
+				gateTaskIds: [...(reusable.gateTaskIds ?? [])], gateCheckCommand: reusable.gateCheckCommand,
+				_gateWorkspace: reusable._gateWorkspace, _gateBaseSha: reusable._gateBaseSha,
+				_gateAffectedTaskIds: reusable._gateAffectedTaskIds, _gateReviewSessionId: reusable._gateReviewSessionId,
+				_contractPath: reusable._contractPath, _contractHash: reusable._contractHash };
+			for (const key of Object.keys(reusable)) if (!(key in next)) delete (reusable as any)[key];
+			Object.assign(reusable, next); board.tasks[slot] = reusable; board.revision++;
+			return reusable;
+		}
 		board.tasks[slot] = reviewTask;
 	} else {
 		// Keep the executable canonical slot ahead of any tombstoned duplicate so id-based ledger lookups
@@ -2414,6 +3073,7 @@ export function createReviewerTask(board: WorkLedger, workerTask: WorkTask, revi
 
 /** Stable identity of one worker delivery attempt. Changes on re-dispatch or rework, so a stale PASS cannot apply. */
 export function deliveryVersionOf(task: WorkTask): string {
+	if (task._gateAggregateFor) return [task.id, "gate-manifest", String(task._gateEpoch ?? 0), task._gateManifestHash ?? "unmaterialized"].join("|");
 	return [task.id, task.runId ?? "", task.sessionId ?? "", task.dispatchedAt ?? "", String(task.retryCount ?? 0)].join("|");
 }
 
@@ -2457,7 +3117,7 @@ function suppliedIdentityProblem(field: string, value: string | undefined): stri
  */
 export function hasValidReview(board: WorkLedger, workerTask: WorkTask): boolean {
 	const version = deliveryVersionOf(workerTask);
-	const owners = canonicalReviewSlots(board, reviewerTaskId(workerTask.id));
+	const owners = canonicalReviewSlots(board, reviewerTaskId(workerTask.id, board));
 	if (owners.length !== 1) return false;
 	const slot = owners[0];
 	if (slot.reviewAdvisory) return false; // non-gating feedback can never authorize mandatory review
@@ -2744,7 +3404,11 @@ export function recordReview(
 	}
 	// Identity is canonical both ways: a receipt may not name a foreign review slot for this worker, and a
 	// bogus W-rev-* must never fall through to auto-creating a new reviewer. No mutation has happened yet.
-	const canonicalReviewId = reviewerTaskId(workerTask.id);
+	const canonicalReviewId = reviewerTaskId(workerTask.id, board);
+	const phaseGate = gateForAggregate(board, workerTask);
+	if (phaseGate && (!knownSlot || knownSlot !== phaseGate || !incoming.attemptId || !incoming.deliveryVersion || !incoming.reviewerRunId || !incoming.reviewerSessionId)) {
+		throw new ReviewReceiptOriginError(`${incoming.reviewTaskId}: Phase Gate needs a pre-registered reciprocal CP slot and a complete dispatch origin; legacy/originless PASS is forbidden.`, submitted);
+	}
 	if (incoming.reviewTaskId !== canonicalReviewId) {
 		throw new ReviewReceiptOriginError(`${incoming.reviewTaskId ?? "(missing)"}: receipt does not name the canonical reviewer of ${workerTask.id} (${canonicalReviewId}). A verdict can only settle its own worker's review slot; no reviewer was created or touched.`, submitted);
 	}
@@ -2849,6 +3513,13 @@ export function recordReview(
 	incoming.verdict = effective;
 	incoming.observedDeliveryVersion = liveVersion;
 	incoming.reasons = reasons.filter(Boolean);
+	if (reviewTask.kind === "gate" && resolution.kind === "current" && effective === "REWORK") {
+		const ids = [...new Set(incoming.nextActions.flatMap(action => action.match(/\bW-[A-Za-z0-9_-]+\b/g) ?? []))];
+		if (!ids.length || ids.some(id => !reviewTask.gateTaskIds?.includes(id))) {
+			effective = "INCOMPLETE"; incoming.verdict = effective;
+			incoming.reasons = [...(incoming.reasons ?? []), "Gate REWORK NEXT must identify exact bundled slice taskIds, not foreign tasks"];
+		}
+	}
 	if (effective !== submittedVerdict) incoming.originalVerdict = submittedVerdict;
 	// A non-current receipt is retained for lineage only: it is never applied to any live task.
 	if (resolution.kind !== "current") incoming.discarded = true;
@@ -2920,16 +3591,34 @@ export function recordReview(
 	// A newer executing owner was converted to STALE above, so PASS/REWORK/ESCALATE can never demote it.
 	switch (effective) {
 		case "PASS": {
-			workerTask.status = "done";
-			workerTask.archivedAt = incoming.createdAt;
-			workerTask.reason = `Independent review PASS by ${reviewTask.role}`;
+			const unfinished = dependencyBlockers(board, workerTask, true);
 			workerTask.evidence.push(...evidenceLines);
+			if (unfinished.length) {
+				workerTask.status = "reported";
+				workerTask.reason = `Valid independent PASS retained; settlement waits for accepted inputs: ${unfinished.join("; ")}`;
+				workerTask._pendingSettlement = { kind: "review", deliveryVersion: deliveryVersionOf(workerTask), attemptId: incoming.resolvedAttemptId, fingerprint: reviewTask.reviewFingerprint };
+			} else {
+				workerTask.status = "done"; workerTask.archivedAt = incoming.createdAt;
+				workerTask.reason = `Independent review PASS by ${reviewTask.role}`;
+				delete workerTask._pendingSettlement;
+			}
 			reviewTask.status = "done";
 			reviewTask.archivedAt = incoming.createdAt;
 			reviewTask.evidence.push(...evidenceLines);
 			break;
 		}
 		case "REWORK": {
+			if (reviewTask.kind === "gate") {
+				reviewTask._gateAffectedTaskIds = [...new Set(incoming.nextActions.flatMap(action => action.match(/\bW-[A-Za-z0-9_-]+\b/g) ?? []))];
+				reviewTask._gateReviewSessionId = reviewTask.sessionId;
+				reviewTask.status = "blocked"; workerTask.status = "blocked";
+				reviewTask.reason = `Williams must register targeted gateFixFor repairs for: ${reviewTask._gateAffectedTaskIds.join(", ")}; terminal original slices are never reopened`;
+				workerTask.reason = reviewTask.reason;
+				reviewTask.evidence.push(...evidenceLines); workerTask.evidence.push(...evidenceLines);
+				archiveReviewAttempt(board, reviewTask, "blocked");
+				delete reviewTask.sessionId; delete reviewTask.runId; delete reviewTask.dispatchedAt;
+				break;
+			}
 			const gate = reworkProgressGate(board, reviewTask, incoming, workerTask);
 			// D1: spending the authorisation names THIS epoch, so the next unchanged round holds again.
 			if (gate.authorization) consumeReworkRequeue(workerTask, reviewTask, gate.authorization);
@@ -2987,9 +3676,17 @@ export function recordReview(
 			workerTask.status = "blocked";
 			workerTask.reason = `Review ESCALATE: ${incoming.defects[0] || incoming.reasons[0] || "needs parent arbitration"}`;
 			workerTask.evidence.push(...evidenceLines);
-			reviewTask.status = "done";
-			reviewTask.archivedAt = incoming.createdAt;
 			reviewTask.evidence.push(...evidenceLines);
+			if (reviewTask.kind === "gate") {
+				// An arbitrated review is closed history, NOT an accepted Gate. Only a current PASS
+				// makes the Gate terminal; Williams may explicitly rearm this blocked epoch.
+				reviewTask.status = "blocked"; reviewTask.reason = `${workerTask.reason}; Williams must arbitrate before explicitly rearming this Gate`;
+				reviewTask._gateReviewSessionId = reviewTask.sessionId;
+				archiveReviewAttempt(board, reviewTask, "blocked");
+				delete reviewTask.sessionId; delete reviewTask.runId; delete reviewTask.dispatchedAt;
+			} else {
+				reviewTask.status = "done"; reviewTask.archivedAt = incoming.createdAt;
+			}
 			break;
 		}
 		case "INCOMPLETE": {
@@ -3349,6 +4046,7 @@ export interface ReviewPolicyInput {
 	autoAccept?: boolean;
 	reviewerRole?: string;
 	declaredReadOnly?: boolean;
+	id?: string; gateId?: string; kind?: TaskKind;
 }
 
 export interface ReviewPolicyDecision {
@@ -3378,6 +4076,7 @@ export interface ReviewPolicyDecision {
 export function decideReviewPolicy(
 	role: string,
 	input: ReviewPolicyInput,
+	board?: WorkLedger,
 ): ReviewPolicyDecision {
 	const decision = (mode: ReviewPolicyDecision["mode"], reason: string): ReviewPolicyDecision => ({
 		mode, advisory: mode === "advisory",
@@ -3396,12 +4095,18 @@ export function decideReviewPolicy(
 			? `explicit reviewerRole ${input.reviewerRole} forces independent review`
 			: 'reviewTier "llm" forces independent review');
 	}
+	const registered = input.id && board ? board.tasks.find(task => task.id === input.id) : undefined;
+	const gated = Boolean(registered && ["booker", "bridges"].includes(role) && gateForSlice(board!, registered));
+	if (gated && input.autoAccept === true && hasMachineAssertions(registered!)) {
+		return decision("deterministic", "validated Phase Gate owns semantics; machine-only autoAccept slice may self-settle");
+	}
 	if (input.reviewTier === "none") {
 		return decision("exempt", 'reviewTier "none" waives reviewer spawn (takes precedence over autoAccept:false)');
 	}
 	if (input.reviewTier === "deterministic" && input.autoAccept === true) {
-		return decision("deterministic", "deterministic+autoAccept automatic settlement route");
+		return decision("deterministic", gated ? "deterministic slice self-settles; independent semantics are owned by its Phase Gate" : "deterministic+autoAccept automatic settlement route");
 	}
+	if (gated) return decision("exempt", "registered Phase Gate owns the slice's independent semantic review");
 	if (input.autoAccept === false) {
 		return decision("blocking", "autoAccept:false explicitly requests independent review");
 	}
@@ -3467,7 +4172,9 @@ export interface AmendInput {
 	readPaths?: string[];
 	writePaths?: string[];
 	title?: string;
-	dependsOn?: string[];
+	dependsOn?: TaskDep[];
+	deliverables?: string[];
+	gateTaskIds?: string[]; gateId?: string; gateCheckCommand?: string; gateFixFor?: string;
 	retryAsRework?: boolean;
 	/** Promote a planned/scouting intent task to ready once concrete writePaths are filled in. */
 	publish?: boolean;
@@ -3476,7 +4183,52 @@ export interface AmendInput {
 	by?: string;
 }
 
+/** Prospective scope validation shares registration's concrete-directory semantics and runs before mutation. */
+function amendedShape(task: WorkTask, input: AmendInput, cwd: string): WorkTask {
+	const candidate = { ...task,
+		...(input.readPaths !== undefined ? { readPaths: paths(input.readPaths, "readPaths", cwd) } : {}),
+		...(input.writePaths !== undefined ? { writePaths: paths(input.writePaths, "writePaths", cwd) } : {}),
+		...(input.acceptance !== undefined ? { acceptance: strings(input.acceptance, "acceptance", true) } : {}),
+		...(input.dependsOn !== undefined ? { dependsOn: parseDependencies(input.dependsOn) } : {}),
+		...(input.deliverables !== undefined ? { deliverables: strings(input.deliverables, "deliverables") } : {}),
+	};
+	if (candidate.role === "cp" && candidate.writePaths.length) throw new Error(`${task.id}: cp tasks cannot own writes.`);
+	if (candidate.readMode === "snapshot" && candidate.writePaths.length) throw new Error(`${task.id}: snapshot reads cannot own writes.`);
+	for (const path of candidate.deliverables ?? []) {
+		if (isAbsolute(path) || path.split(/[\\/]/).includes("..") || /[\\/]$/.test(path) || !path.trim()) throw new Error(`${task.id}: deliverables must be exact relative file paths without traversal.`);
+		const full = resolve(cwd, path), covered = candidate.writePaths.some(scope => {
+			const base = resolve(scopeBase(scope));
+			return full === base || /\/(?:\*\*)?$/.test(scope) && full.startsWith(base.replace(/\/$/, "") + "/");
+		});
+		if (!covered) throw new Error(`${task.id}: deliverable not covered by writePaths: ${path}`);
+	}
+	const exempt = task.kind === "gate" || Boolean(task.parentTaskId) || task.role === "parent" || Boolean(task.splitWaiverReason)
+		|| /\b(?:integrate|integration|merge|release|reconcile)\b/i.test(`${task.id} ${input.title ?? task.title}`);
+	if (!exempt) {
+		const directories = candidate.writePaths.filter(path => /\/(?:\*\*)?$/.test(path));
+		const genericTest = directories.some(path => /(?:^|\/)(?:__)?tests?(?:\/|$)|specs?\//i.test(path));
+		const source = candidate.writePaths.some(path => !/(?:^|\/)(?:__)?tests?(?:\/|$)|specs?\//i.test(path));
+		if (directories.length >= 2 || genericTest && source && ["booker", "bridges"].includes(task.role)) throw new Error(`${task.id}: amendment introduces broad multi-directory/source-plus-generic-tests locks; use concrete files or a substantive split waiver.`);
+		if (candidate.writePaths.length >= 6) throw new Error(`${task.id}: amendment exceeds five writePaths; group a bounded verification loop with a substantive split waiver.`);
+	}
+	const speculative = speculativeTaskProblem(candidate, cwd);
+	if (speculative) throw new Error(speculative);
+	return candidate;
+}
 export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cwd()): WorkTask {
+	if (Object.keys(input).some(key => key.startsWith("_"))) throw new Error("Private engine/provenance fields cannot be amended.");
+	const original = board.tasks.find(task => task.id === input.id);
+	if (original?._gateAggregateFor) throw new Error(`${original.id}: engine-owned aggregate cannot be amended.`);
+	if (original?.kind === "gate" && (original.runId || original.sessionId || original.dispatchedAt) && !terminalWork(original.status)) throw new Error(`${original.id}: reconcile the Gate attempt before changing its scope.`);
+	const draft = structuredClone(board);
+	const changed = amendTaskMutable(draft, input, cwd);
+	normalizePhaseGraph(draft, cwd);
+	reconcileSpeculativeInputs(draft);
+	refreshPhaseGates(draft);
+	commitLedgerDraft(board, draft);
+	return board.tasks.find(task => task.id === changed.id)!;
+}
+function amendTaskMutable(board: WorkLedger, input: AmendInput, cwd: string): WorkTask {
 	const task = board.tasks.find(t => t.id === input.id);
 	if (!task) throw new Error(`Unknown task id: ${String(input.id)}.`);
 	const guard = canAmendTask(task);
@@ -3501,7 +4253,10 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 	// its dispatch prompt, not the ledger — amending read/write paths on a live leased task cannot rebind
 	// it, so the ledger would believe a scope the child never honors. Refuse unless retryAsRework
 	// re-dispatches the task with the new scope in the same call.
-	if ((input.readPaths !== undefined || input.writePaths !== undefined) && !input.retryAsRework
+	const prospective = amendedShape(task, input, cwd);
+	const bindingChange = input.readPaths !== undefined || input.writePaths !== undefined || input.deliverables !== undefined || input.dependsOn !== undefined
+		|| input.gateId !== undefined || input.gateTaskIds !== undefined || input.gateFixFor !== undefined || input.gateCheckCommand !== undefined;
+	if (bindingChange && !input.retryAsRework
 		&& (task.status === "running" || task.status === "uncertain") && (task.sessionId || task.runId)) {
 		throw new Error(`${task.id}: readPaths/writePaths cannot be amended on a live (running/uncertain) leased task — the in-flight child still enforces the scope baked into its dispatch prompt, so the amendment would not be enforced. Fix: include retryAsRework:true so the task re-dispatches with the new scope, or wait for the child to finish and amend the non-live task.`);
 	}
@@ -3521,6 +4276,8 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 	if (input.retryAsRework) priorValues.status = task.status;
 
 	if (input.retryAsRework) {
+		const liveReview = currentBlockingReviews(board, task).find(review => liveWork(review.status) || !terminalWork(review.status) && Boolean(review.runId || review.sessionId || review.dispatchedAt));
+		if (liveReview) throw new Error(`${task.id}: reconcile linked reviewer ${liveReview.id} before retry; a scope amendment cannot abandon its lease.`);
 		const retry = canRetryAsRework(task);
 		if (!retry.ok) throw new Error(`${task.id}: retryAsRework refused — ${retry.reason}`);
 		// Preserve the prior attempt verbatim in evidence/history before reopening.
@@ -3536,6 +4293,8 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 		delete task.runId; delete task.sessionId; delete task.dispatchedAt;
 		delete task.structuredEvidence;
 		delete task.acceptanceAudit;
+		if (task._dependencyPins?.length) task._dependencyPinHistory = [...(task._dependencyPinHistory ?? []), { at, reason: input.reason, pins: structuredClone(task._dependencyPins) }];
+		delete task._artifactPublication; delete task._dependencyPins; delete task._pendingSettlement; delete task._finishedDelivery; delete task._inputStale;
 		// Batch 1 review H1: preserve the manual-dispatch hold on this return-to-ready so schedulerPump
 		// cannot steal the re-dispatch (same guard as the updateTask requeue path). The durable origin
 		// recorded in evidence at dispatch time is the source of truth.
@@ -3569,13 +4328,13 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 	}
 	if (input.readPaths !== undefined) {
 		if (!Array.isArray(input.readPaths) || !input.readPaths.every(p => typeof p === "string")) throw new Error(`${task.id}: readPaths must be a string array.`);
-		task.readPaths = input.readPaths.map(String);
+		task.readPaths = prospective.readPaths;
 		changed.push("readPaths");
 	}
 	if (input.writePaths !== undefined) {
 		if (!Array.isArray(input.writePaths) || !input.writePaths.every(p => typeof p === "string")) throw new Error(`${task.id}: writePaths must be a string array.`);
 		if (task.role === "cp" && input.writePaths.length) throw new Error(`${task.id}: cp tasks cannot own writes; amend refused.`);
-		task.writePaths = input.writePaths.map(String);
+		task.writePaths = prospective.writePaths;
 		if (task.writePaths.length > 0 && task.declaredReadOnly) task.declaredReadOnly = false;
 		changed.push("writePaths");
 	}
@@ -3585,13 +4344,13 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 		changed.push("publish");
 	}
 	if (input.dependsOn !== undefined) {
-		if (!Array.isArray(input.dependsOn) || !input.dependsOn.every(d => typeof d === "string")) throw new Error(`${task.id}: dependsOn must be a string array.`);
-		const missing = input.dependsOn.filter(d => !board.tasks.some(t => t.id === d));
+		const nextDeps = prospective.dependsOn, nextIds = dependencyIds(nextDeps);
+		const missing = nextIds.filter(d => !board.tasks.some(t => t.id === d));
 		if (missing.length) throw new Error(`${task.id}: dependsOn references unknown tasks: ${missing.join(", ")}.`);
-		if (input.dependsOn.includes(task.id)) throw new Error(`${task.id}: cannot depend on itself.`);
+		if (nextIds.includes(task.id)) throw new Error(`${task.id}: cannot depend on itself.`);
 		// Batch 1 review M1: cancelled dependencies never satisfy (silent deadlock), and transitive
 		// cycles created by amendment are never detected by the registration-time check — validate both.
-		const cancelledDeps = input.dependsOn.filter(d => {
+		const cancelledDeps = nextIds.filter(d => {
 			const dep = board.tasks.find(t => t.id === d);
 			return dep && (dep.status === "cancelled" || dep.status === "superseded");
 		});
@@ -3599,7 +4358,7 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 			throw new Error(`${task.id}: dependsOn references cancelled/superseded tasks (${cancelledDeps.join(", ")}) which can never satisfy — the task would deadlock. Fix: remove them or register live replacements first.`);
 		}
 		const priorDependsOn = task.dependsOn;
-		task.dependsOn = input.dependsOn.map(String);
+		task.dependsOn = nextDeps;
 		// Full-board transitive cycle check, same DFS semantics as registration. On failure the
 		// dependsOn mutation is rolled back so the board is never left in an unschedulable state.
 		const visiting = new Set<string>(), visited = new Set<string>();
@@ -3607,7 +4366,7 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 			if (visiting.has(id)) throw new Error(`${task.id}: amending dependsOn introduces a dependency cycle involving ${id}. dependsOn was rolled back; fix the chain and retry.`);
 			if (visited.has(id)) return;
 			visiting.add(id);
-			for (const dep of board.tasks.find(t => t.id === id)?.dependsOn ?? []) visit(dep);
+			for (const dep of dependencyIds(board.tasks.find(t => t.id === id)?.dependsOn ?? [])) visit(dep);
 			visiting.delete(id); visited.add(id);
 		};
 		try { for (const t of board.tasks) visit(t.id); } catch (error) {
@@ -3616,9 +4375,22 @@ export function amendTask(board: WorkLedger, input: AmendInput, cwd = process.cw
 		}
 		changed.push("dependsOn");
 	}
+	if (input.deliverables !== undefined) {
+		priorValues.deliverables = task.deliverables;
+		task.deliverables = prospective.deliverables; changed.push("deliverables");
+	}
+	for (const field of ["gateId", "gateTaskIds", "gateCheckCommand", "gateFixFor"] as const) {
+		if (input[field] === undefined) continue;
+		priorValues[field] = task[field];
+		if (field === "gateTaskIds") task.gateTaskIds = strings(input.gateTaskIds, "gateTaskIds");
+		else { if (typeof input[field] !== "string") throw new Error(`${task.id}: ${field} must be a string.`); task[field] = input[field] as string; }
+		changed.push(field);
+	}
+	// Deliverable declarations remain machine-audited after every scope/AC amendment, including old ones.
+	for (const path of task.deliverables ?? []) { const criterion = `artifact:${path}`; if (!task.acceptance.some(ac => ac.replace(/\s+/g, "").toLowerCase().includes(criterion.toLowerCase()))) task.acceptance.push(criterion); }
 	if (!changed.length) throw new Error(`${task.id}: amend changed nothing; supply at least one mutable field.`);
 
-	if (input.acceptance !== undefined && !input.retryAsRework && (task.status === "reported" || task.status === "reviewing")) {
+	if ((input.acceptance !== undefined || input.deliverables !== undefined || input.writePaths !== undefined) && !input.retryAsRework && (task.status === "reported" || task.status === "reviewing")) {
 		const verdicts = computeAcceptanceAudit(task.acceptance, {
 			executions: task.structuredEvidence?.executions ?? [],
 			cwd,
@@ -3885,14 +4657,14 @@ export function buildChildLifecycleView(
 		const ownLease = liveLeases.find(l => l.id === task.id);
 		const conflictHolders = new Set<string>();
 		for (const other of liveLeases) {
-			if (other.id !== task.id && !taskConflict(task, other)) continue;
+			if (other.id !== task.id && !taskConflict(task, other, board)) continue;
 			if (other.id !== task.id && reviewingReadAllowed(task, other)) continue;
 			conflictHolders.add(other.id);
 		}
 		for (const other of board.tasks) {
 			if (other.id === task.id) continue;
 			if (!scopeBlockingLive(board, other, now)) continue;
-			if (!taskConflict(task, other) || reviewingReadAllowed(task, other)) continue;
+			if (!taskConflict(task, other, board) || reviewingReadAllowed(task, other)) continue;
 			conflictHolders.add(other.id);
 		}
 		const leaseLive = Boolean(ownLease);

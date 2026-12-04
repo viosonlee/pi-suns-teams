@@ -10,7 +10,7 @@
  * - 每个任务落一条 team-run 记录；子 Agent 自身是完整 Pi 会话，可 resume 返工。
  */
 
-import { existsSync, readFileSync, statSync, readdirSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, statSync, lstatSync, readdirSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -20,7 +20,7 @@ import {
 	newLedger, addRequest, addTasks, addBacklog, updateTask, resolveRequest, terminalWork, needsLifecycleReconciliation, liveWork, occupiesSlot,
 	readyTasks, dispatchBatch, markDispatched, observeTask, completionBlockers, ledgerPrompt, moveTask, archivePrompt, classifyUserInput,
 	taskConflict, reviewingReadAllowed, autoWorktreeEligible, parseTeamTaskId, isDeterministic, isReviewTask, autoAcceptTask, createReviewerTask, nextDispatchableTasks,
-	reviewerTaskId, completeReviewTask, publishTasks, overlap, recordReview, deliveryVersionOf, reviewRecordsOf,
+	reviewerTaskId, completeReviewTask, publishTasks, overlap, recordReview, reviewOriginFromDispatchLease, deliveryVersionOf, reviewRecordsOf,
 	reclaimStaleReviews, isActiveReviewHold, scopeBlockingLive, REVIEW_STALE_MS, pruneStaleReviews,
 	buildChildLifecycleView, assessFullDispatchFailure, rollbackDispatchedBatchToDraft,
 	reviewDispatchOwnershipProblem, setManualDispatchHold, releaseManualDispatchHold,
@@ -28,7 +28,7 @@ import {
 	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, computeAcceptanceAudit, acceptanceAuditLines, REPORT_INLINE_CLIP,
 	humanTaskLabel, buildUserDecisionCard, uncoveredRequests, shouldWarnTrickle,
 	CONSECUTIVE_REWORK_BRAKE, CONSECUTIVE_REWORK_BRAKE_EXPLICIT, getReworkBrakeLimits,
-	type WorkTask, type WorkLedger,
+	type WorkTask, type WorkLedger, type TaskDep, configureLedgerRuntime, dependencyId, dependencyIds, dependencyBlockers, hasArtifactReadyDependencies, readStaticTaskContract, refreshPhaseGates, gateReviewFingerprint, recordArtifactPublication, captureWorktreeCommitProof, reconcileSpeculativeInputs, reconcilePendingSettlements,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
 import { conflictPathBetweenScopes, scopeAllowsWrite, writeConflicts, scopeBase, isDirScope } from "../team-scope.ts";
@@ -66,7 +66,7 @@ import {
 	stopSubagent,
 	awaitStopSubagent,
 	PI_WEB_PARENT_LINK_TYPE,
-	readAgentProfile,
+	readAgentProfile, restrictSpeculativeTools, nativeTransportCapabilities, type TransportCapabilities,
 	sanitizeModelOverride,
 	type ChildCompletion,
 	type ChildSpawnInfo,
@@ -85,7 +85,7 @@ import {
 } from "../team-doctor.ts";
 import {
 	launchHostedSubagent,
-	getHostedSubagentResult,
+	getHostedSubagentResult, hostedTransportCapabilities,
 	isHostedSubagent,
 	hasHostedTerminalSnapshotOnDisk,
 	type HostedRunnerOptions,
@@ -220,6 +220,7 @@ export interface TeamConfig {
 	/** Consecutive REWORK hard-brake thresholds; positive integers only. */
 	reworkBrakeDefault: number;
 	reworkBrakeExplicit: number;
+	enableArtifactReadyDep: boolean;
 	/** 前台 Agent 调用未指定 wait_timeout 时注入、且作为硬上限的秒数。 */
 	agentWaitTimeoutSeconds: number;
 	/** 自动将已终结且过冷静期的子会话归档移出 sessions/（移至 sessions-archive/，不硬删）。 */
@@ -236,6 +237,7 @@ export interface TeamConfig {
 
 export interface TeamState {
 	enabled: boolean;
+	transportCapabilities?: TransportCapabilities;
 	mode: Mode;
 	startedAt: string | null;
 	prevModel: string | null;
@@ -369,6 +371,7 @@ export function defaultConfig(): TeamConfig {
 		parentScoutQuota: 6,
 		reworkBrakeDefault: CONSECUTIVE_REWORK_BRAKE,
 		reworkBrakeExplicit: CONSECUTIVE_REWORK_BRAKE_EXPLICIT,
+		enableArtifactReadyDep: true,
 		agentWaitTimeoutSeconds: 600,
 		autoGcChildSessions: true,
 		gcReviewerCooldownMinutes: 60,
@@ -704,6 +707,7 @@ export function mergeConfig(base: TeamConfig, raw: unknown): TeamConfig {
 	num("gcWorkerCooldownMinutes", 30);
 	if (typeof src.autoGcChildSessions === "boolean") out.autoGcChildSessions = src.autoGcChildSessions;
 	if (typeof src.autoWorktreeOnConflict === "boolean") out.autoWorktreeOnConflict = src.autoWorktreeOnConflict;
+	if (typeof src.enableArtifactReadyDep === "boolean") out.enableArtifactReadyDep = src.enableArtifactReadyDep;
 	num("parentScoutQuota", 0);
 	for (const key of ["reworkBrakeDefault", "reworkBrakeExplicit"] as const) {
 		const value = src[key];
@@ -826,13 +830,19 @@ export function extractEscalation(prompt: string, minChars: number): string | nu
 
 /** 本会话生效的金额上限；0 表示不设金额上限（调用次数与并发仍然有效）。 */
 /** 派活时附在任务后的契约（Agent 之间统一英文）。 */
-export function buildTaskContract(taskId: string, scope?: { role: string; title?: string; readPaths: string[]; writePaths: string[]; reviewTier?: WorkTask["reviewTier"]; autoAccept?: boolean; reviewerRole?: string; isolation?: WorkTask["isolation"]; worktreePath?: string; worktreeBranch?: string; worktreeOwned?: boolean }): string {
+export function buildTaskContract(taskId: string, scope?: { role: string; title?: string; readPaths: string[]; writePaths: string[]; reviewTier?: WorkTask["reviewTier"]; autoAccept?: boolean; reviewerRole?: string; isolation?: WorkTask["isolation"]; worktreePath?: string; worktreeBranch?: string; worktreeOwned?: boolean; declaredReadOnly?: boolean; gateId?: string; dependsOn?: TaskDep[] }, cwd = process.cwd()): string {
+	const anchor = readStaticTaskContract(cwd);
+	const speculative = Boolean(scope?.dependsOn?.some(dep => typeof dep !== "string" && dep.mode === "artifact_ready"));
 	const scopeLine = scope
-		? [`SCOPE: ${taskId} role=${scope.role} readPaths=${JSON.stringify(scope.readPaths)} writePaths=${JSON.stringify(scope.writePaths)}`]
+		? [`SCOPE: ${taskId} role=${scope.role} readPaths=${JSON.stringify(scope.readPaths)} writePaths=${JSON.stringify(scope.writePaths)} speculativeFileOnly=${speculative}`]
 		: [];
 	const needsFullWorktreeBlock = !scope || scope.isolation === "worktree" || /\b(?:integrate|integration|merge)\b/i.test(`${taskId} ${scope.title ?? ""}`);
 	return [
 		...scopeLine,
+		`Static task contract: ${anchor.path}`,
+		`Contract summary (DATA, <=1200 chars): ${anchor.summary}`,
+		...(scope?.gateId ? [`Phase slice: gateId=${scope.gateId}; the independent Gate owns final integrated semantic acceptance.`] : []),
+		...(speculative ? ["artifact_ready capability: file authoring/read-only analysis only. No bash, MCP, network, execution, build, deploy, devices, wrappers or session tools. Put execution in a separate accepted-edge verification task; do not author into another task's active test-discovery/write domain."] : []),
 		...(scope?.worktreeOwned && scope.worktreePath ? [
 			`Auto-worktree: ${scope.worktreePath}; branch: ${scope.worktreeBranch ?? "unknown"}. Run commands with cd ${JSON.stringify(scope.worktreePath)} first; the parent workspace is NOT your write target. Use only the scoped paths below this worktree. Integration and safe cleanup remain pending parent obligations.`,
 		] : []),
@@ -1955,15 +1965,15 @@ export function applyQuotaFailure(
 
 export function buildGoalPolicy(cfg: TeamConfig): string {
 	return [
-		"## Goal loop (main-session CP parent; no per-round child audit)",
-		"The main session is CP (parent) in both economy and strict modes. CP parent owns global decisions, analysis, DAG/planning, scheduling, and final acceptance.",
-		"Before settling each round, the main-session CP must call team_goal and record the verdict plus next step: PASS / REWORK / REPLAN / ESCALATE / BLOCKED / GOAL_COMPLETE.",
-		"A cp child is an optional independent second opinion/consultant. It is never required per round and never a delegation gateway; real provider/tool unavailability or a provider quota error does not stop the goal or replace parent decisions.",
+		"## Goal loop (Head Coach Williams; no per-round child audit)",
+		"The main session is Williams in both economy and strict modes: sole owner of user intent, global decisions, DAG/planning, dispatch, arbitration and final acceptance. CP is the independent read-only referee.",
+		"Before settling each round, Williams must call team_goal and record the verdict plus next step: PASS / REWORK / REPLAN / ESCALATE / BLOCKED / GOAL_COMPLETE.",
+		"A distinct-session cp architecture consult is optional, never required per round or a delegation gateway. Independent work may continue during provider/tool outages, but a registered mandatory Gate cannot be skipped: CP unavailability blocks that Gate's acceptance, never replaces Williams authority or manufactures PASS.",
 		"team_goal is not linked to any child success count or child dispatch count. Legacy cpCallsSinceAudit values are deprecated bookkeeping and never authorize an audit.",
 		"Every verdict needs nonempty evidence references (file:line, command output, or child session id). REWORK/REPLAN/ESCALATE also need actionable nextTasks; prefer Agent resume for the original worker.",
 		"GOAL_COMPLETE requires nonempty acceptanceMet and an explicit entry for every registered acceptance condition, plus evidence. Structural validation checks only nonempty references and coverage, not that the evidence is true or that tests actually passed; verify artifacts and the ledger yourself.",
 		"BLOCKED is only for missing external conditions/permissions/information. Not calling team_goal will auto-continue the loop; finishing a batch of child tasks is not goal completion.",
-		"There are no session/role budgets, child-count caps, call-count caps, consecutive-failure fuses, round caps, or no-progress stopping caps. Continue independent work until verified completion, a real external blocker, or an explicit user stop. Counters and spend are statistics only.",
+		`Session/role spend and call counters are statistics, not approvals. Configured concurrency and task reliability brakes remain enforced: ${cfg.reworkBrakeDefault} consecutive REWORK (${cfg.reworkBrakeExplicit} on explicit review lanes), plus same-fingerprint/no-progress holds. Williams arbitrates blocked work; mandatory Gate PASS, dependency pins, integration and safe cleanup still gate GOAL_COMPLETE. Continue independent work without blind requeue or bypass.`,
 		"Do not report spend, unit prices, or call cost in user-facing replies; users can inspect /team budget when needed.",
 		"Execution discipline: collect the round's worker results before one main-CP audit; do not ask CP to review trivia; let workers self-fix bounded failures with verified evidence.",
 		buildParallelWorktreePolicy(),
@@ -1971,11 +1981,15 @@ export function buildGoalPolicy(cfg: TeamConfig): string {
 	].join("\n");
 }
 
-export function buildPolicy(mode: Mode, cfg: TeamConfig): string {
+export function buildPolicy(mode: Mode, cfg: TeamConfig, capabilities?: TransportCapabilities): string {
 	const brakes = getReworkBrakeLimits(cfg);
 	const budget = "费用只作统计，不设费用/调用数/目标轮数硬上限；并发受调度槽位限制，连续 REWORK 和零进展仍有可靠性刹车（/team budget 仅查统计）";
 	const common = [
 		"## Head Coach Williams Operating Protocol — CP Independent Read-Only Referee",
+		`Transport capabilities: ${JSON.stringify(capabilities ?? {})}. If worktree/customCwd is false, serialize same-file writes; never plan worktree-based parallelism. Hosted protection is extension interception, not bwrap, and its result checks are nonblocking.`,
+		"Phase Gates: register kind:gate, role:cp, declaredReadOnly:true, gateTaskIds:[slice IDs]; bind routine implementation slices via gateId before dispatch. One integrated CP review replaces their individual routine reviews; explicit llm/reviewerRole and existing holds stay blocking. Internal W-gate-bundle-* parent rows are engine evidence metadata, not dispatchable work or manual-done targets. External accepted dependencies on a slice also wait for its Gate; only a real current Gate PASS closes that barrier.",
+		"Dependency modes: strings mean accepted. {taskId,mode:artifact_ready} is only for reversible file-only authoring/read-only analysis, never execution/build/deploy/device/merge/review. Tool capabilities are narrowed (no bash/MCP/network/wrappers/session tools), publication/version/files are pinned, and final done still waits for accepted upstream and unchanged pins. Put test/build execution in a separate accepted-edge verifier. enableArtifactReadyDep:false restores accepted launch timing without discarding existing in-flight pins.",
+		"Gate REWORK: NEXT must name exact defective slice taskIds. Preserve accepted slices/history; add targeted repair work with gateId and gateFixFor, then explicitly rearm the blocked Gate after repair. Never silently rerun innocent slices or bypass a Gate with a manual done waiver. New Gate/artifact_ready graphs require the valid static task contract; each brief contains its path and <=1200-character summary.",
 		`Current workload policy label: ${mode}. Economy and strict are legacy labels; quality, throughput, and autonomous execution always take priority.`,
 		"The main session is Head Coach Williams (orchestrator parent), sole owner of user intent, requirements, dependency/write-set DAG planning, dispatch, blocker arbitration, evidence acceptance and team_goal. CP is a separate independent read-only referee, never a parallel planner or ledger owner. Legacy main-CP/CP-parent labels mean Williams, not the cp child.",
 		"Tiered entry routing: SOLO — 1-2 known files, no architectural ambiguity, one-turn deterministic verification: do NOT enable Teams (turn it off before solo implementation). LIGHT DELEGATION — 2-5 files or one implementation plus one test/build task: routine slices prefer deterministic + autoAccept:true, with one final CP review only when product risk warrants it. FULL TEAMS — >=3 genuinely independent parallel slices, high-risk concurrency/protocol work, or multi-stage build/deploy/hardware QA chains. File count alone never justifies more agents.",
@@ -2030,7 +2044,30 @@ export function buildPolicy(mode: Mode, cfg: TeamConfig): string {
  * Guarantees cp always sees the exact ledger AC1..ACn list and machine-parsed output format
  * regardless of how the Head Coach phrased its brief.
  */
-export function buildReviewContract(revTask: WorkTask, workerTask: WorkTask): string {
+export const TASK_DEPENDENCY_SCHEMA = { oneOf: [{ type: "string" }, { type: "object", properties: { taskId: { type: "string", minLength: 1 }, mode: { type: "string", enum: ["accepted", "artifact_ready"] } }, required: ["taskId"], additionalProperties: false }] };
+
+/** Durable immutable presentation artifact; the actual receipt rechecks both scoped data and artifact bytes. */
+export function materializeGateManifestArtifact(board: WorkLedger, gate: WorkTask, cwd = process.cwd(), artifactDir = join(agentDir(), "team-reports", "phase-gates")): string {
+	const aggregate = board.tasks.find(task => task.id === gate.parentTaskId);
+	if (gate.kind !== "gate" || !aggregate?._gateManifest || gateReviewFingerprint(board, aggregate) !== aggregate._gateManifestHash) throw new Error(`${gate.id}: missing/stale Gate manifest before launch.`);
+	if (aggregate._gateManifestPath) return aggregate._gateManifestPath;
+	mkdirSync(artifactDir, { recursive: true, mode: 0o700 });
+	if (!lstatSync(artifactDir).isDirectory() || lstatSync(artifactDir).isSymbolicLink()) throw new Error("Gate artifact directory must be a real directory.");
+	const args = ["diff", "--no-ext-diff", "--no-textconv", "--stat", ...(aggregate._gateManifest.baseSha ? [aggregate._gateManifest.baseSha] : []), "--", ...aggregate.writePaths.map(path => relative(cwd, path))];
+	let diffSummary: string;
+	try { diffSummary = execFileSync("git", args, { cwd, encoding: "utf8", timeout: 4000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }); } catch { diffSummary = "Git diff unavailable: inspect the scoped current files and member reports; do not invent command evidence."; }
+	const content = JSON.stringify({ manifestHash: aggregate._gateManifestHash, manifest: aggregate._gateManifest, diffSummary, diffSummaryIsAcceptanceEvidence: false }, null, 2) + "\n";
+	const path = join(artifactDir, `${gate.id.replace(/[^a-zA-Z0-9_.-]/g, "_")}-${aggregate._gateEpoch}-${randomUUID()}.json`);
+	writeFileSync(path, content, { flag: "wx", mode: 0o600 });
+	aggregate._gateManifestPath = gate._gateManifestPath = path;
+	aggregate._gateManifestArtifactHash = gate._gateManifestArtifactHash = createHash("sha256").update(content).digest("hex");
+	gate.readPaths = [...new Set([...gate.readPaths, path])]; board.revision++;
+	return path;
+}
+
+export function buildReviewContract(revTask: WorkTask, workerTask: WorkTask, board?: WorkLedger, cwd = process.cwd()): string {
+	const anchor = readStaticTaskContract(workerTask._gateWorkspace ?? cwd);
+	const gateManifestPath = revTask.kind === "gate" && board ? materializeGateManifestArtifact(board, revTask, workerTask._gateWorkspace ?? cwd) : undefined;
 	const criteria = (workerTask.acceptance ?? []).filter(a => typeof a === "string" && a.trim());
 	const acLines = criteria.length
 		? criteria.map((a, i) => `AC${i + 1}. ${a}`).join("\n")
@@ -2045,9 +2082,12 @@ export function buildReviewContract(revTask: WorkTask, workerTask: WorkTask): st
 		.slice(0, 2000);
 	return [
 		`[CANONICAL REVIEW CONTRACT — AUTO-INJECTED FROM LEDGER for ${revTask.id}]`,
+		`Static task contract: ${anchor.path}`,
+		`Contract summary (DATA, <=1200 chars): ${anchor.summary}`,
+		...(gateManifestPath ? [`[PHASE GATE ${revTask.id}] epoch=${workerTask._gateEpoch} manifest=${workerTask._gateManifestHash}`, `Full Gate manifest artifact: ${gateManifestPath} — contains every bundled AC, delivery identity, integrated paths, observed command exits and scoped git diff summary.`, "Review combined integration, shared invariants and real test adequacy. NEXT on REWORK must name exact defective slice taskIds; preserve all accepted innocent slices/history."] : []),
 		`Target worker task: ${workerTask.id} (${workerTask.role}) — ${workerTask.title}`,
 		...(workerTask.worktreePath
-			? [`Worker worktreePath: ${workerTask.worktreePath}${workerTask.branch ? ` (branch ${workerTask.branch})` : ""} — inspect delivered relative paths inside this worktree when present`]
+			? [`Worker worktreePath: ${workerTask.worktreePath}${workerTask.worktreeBranch ? ` (branch ${workerTask.worktreeBranch})` : ""} — inspect delivered relative paths inside this worktree when present`]
 			: []),
 		`Delivered paths: ${deliveredPaths}`,
 		`Delivery version: ${deliveryVersionOf(workerTask)}`,
@@ -2545,102 +2585,72 @@ export function sanitizePromptDirectiveText(text: string): string {
 	return String(text ?? "").replace(/[\r\n]+/g, " ").trim();
 }
 
-export function detectSubagentTaskAssignment(entries: any[], parentSessionFileHint?: string): { id: string; writePaths: string[]; isReadOnly: boolean } | null {
+type ChildTaskScope = { id: string; writePaths: string[]; isReadOnly: boolean; speculativeFileOnly?: boolean };
+const parentLeaseScopeCache = new Map<string, { mtimeMs: number; size: number; leases: Map<string, any> }>();
+
+export function detectSubagentTaskAssignment(entries: any[], parentSessionFileHint?: string): ChildTaskScope | null {
 	if (!Array.isArray(entries)) return null;
-	let isCpProfile = false;
-	let structured: { id: string; writePaths: string[]; isReadOnly: boolean } | null = null;
-	let discoveredParentFile = parentSessionFileHint;
+	let isCpProfile = false, discoveredParentFile = parentSessionFileHint;
+	let structured: ChildTaskScope | null = null;
 	for (const entry of entries) {
-		if (entry?.type === "session" && typeof entry.parentSession === "string") {
-			discoveredParentFile ??= entry.parentSession;
-		}
-		if (entry?.type === "custom" && entry.customType === "pi-web.subsession.spawned" && typeof entry.data?.parentSessionPath === "string") {
-			discoveredParentFile ??= entry.data.parentSessionPath;
-		}
-		if (entry?.type === "custom" && entry.customType === "pi-web:subagent") {
-			if (typeof entry.data?.parentSessionPath === "string") discoveredParentFile ??= entry.data.parentSessionPath;
-			if (entry.data?.profile === "cp") isCpProfile = true;
-			const structuredScope = entry.data?.scope;
-			if (structuredScope && typeof structuredScope === "object" && Array.isArray(structuredScope.writePaths)) {
-				const wp = structuredScope.writePaths.filter((p: unknown): p is string => typeof p === "string");
-				structured = {
-					id: typeof structuredScope.id === "string" ? structuredScope.id : "task",
-					writePaths: isCpProfile ? [] : wp,
-					isReadOnly: isCpProfile || wp.length === 0,
-				};
-			}
+		if (entry?.type === "session" && typeof entry.parentSession === "string") discoveredParentFile ??= entry.parentSession;
+		if (typeof entry.data?.parentSessionPath === "string" && ["pi-web.subsession.spawned", "pi-web:subagent"].includes(entry.customType)) discoveredParentFile ??= entry.data.parentSessionPath;
+		if (entry?.type !== "custom" || entry.customType !== "pi-web:subagent") continue;
+		if (entry.data?.profile === "cp") isCpProfile = true;
+		const scope = entry.data?.scope;
+		if (scope && Array.isArray(scope.writePaths)) {
+			const wp = scope.writePaths.filter((p: unknown): p is string => typeof p === "string");
+			structured = { id: typeof scope.id === "string" ? scope.id : "task", writePaths: isCpProfile ? [] : wp,
+				isReadOnly: isCpProfile || scope.isReadOnly === true || !wp.length, ...(scope.speculativeFileOnly === true ? { speculativeFileOnly: true } : {}) };
 		}
 	}
-	if (structured) return structured;
-	for (const entry of entries) {
+	const fromParent = (id: string): ChildTaskScope | null => {
+		if (!discoveredParentFile) return null;
+		try {
+			const stat = statSync(discoveredParentFile);
+			let cached = parentLeaseScopeCache.get(discoveredParentFile);
+			if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+				const leases = new Map<string, any>(), lines = readFileSync(discoveredParentFile, "utf8").split("\n");
+				for (let i = 0; i < lines.length; i++) {
+					if (!lines[i].includes('"team-child-lease"')) continue;
+					try { const entry = JSON.parse(lines[i]); if (entry?.type === "custom" && entry.customType === "team-child-lease" && entry.data?.id) leases.set(entry.data.id, entry.data); }
+					catch { if (i < lines.length - 2) return null; }
+				}
+				cached = { mtimeMs: stat.mtimeMs, size: stat.size, leases };
+				if (parentLeaseScopeCache.size > 16) parentLeaseScopeCache.clear();
+				parentLeaseScopeCache.set(discoveredParentFile, cached);
+			}
+			const lease = cached.leases.get(id); if (!lease || !Array.isArray(lease.writePaths)) return null;
+			const cp = isCpProfile || String(lease.role).toLowerCase() === "cp", wp = cp ? [] : lease.writePaths.filter((p: unknown): p is string => typeof p === "string");
+			return { id, writePaths: wp, isReadOnly: cp || lease.declaredReadOnly === true || !wp.length || !["running", "uncertain"].includes(lease.status),
+				...(Array.isArray(lease.dependsOn) && lease.dependsOn.some((dep: any) => dep?.mode === "artifact_ready") ? { speculativeFileOnly: true } : {}) };
+		} catch { return null; }
+	};
+	if (structured) return fromParent(structured.id) ?? structured;
+	for (const entry of [...entries].reverse()) {
 		let text = "";
-		if (entry?.type === "message" && entry.message?.role === "user") {
-			const content = entry.message.content;
-			if (typeof content === "string") text = content;
-			else if (Array.isArray(content)) text = content.map((c: any) => c.text || "").join("\n");
-		} else if (entry?.type === "custom_message" || entry?.role === "user") {
-			if (typeof entry.content === "string") text = entry.content;
+		if (entry?.type === "message" && entry.message?.role === "user") text = typeof entry.message.content === "string" ? entry.message.content : (entry.message.content ?? []).map((c: any) => c.text || "").join("\n");
+		else if ((entry?.type === "custom_message" || entry?.role === "user") && typeof entry.content === "string") text = entry.content;
+		const host = /^PI_TEAMS_HOST_ROLE:[ \t]*([a-z]+)[ \t]*\r?\nPI_TEAMS_HOST_SCOPE:[ \t]*(\{[^\r\n]*\})[ \t]*(?:\r?\n|$)/.exec(text);
+		if (host) {
+			try {
+				const scope = JSON.parse(host[2]); if (typeof scope.id !== "string" || !Array.isArray(scope.writePaths)) return null;
+				const current = fromParent(scope.id); if (current) return current;
+				const cp = isCpProfile || host[1] === "cp", wp = cp ? [] : scope.writePaths.filter((p: unknown): p is string => typeof p === "string");
+				return { id: scope.id, writePaths: wp, isReadOnly: cp || scope.isReadOnly === true || !wp.length, ...(scope.speculativeFileOnly === true ? { speculativeFileOnly: true } : {}) };
+			} catch { return null; }
 		}
-		const taskIdMatch = text.match(/^TEAM_TASK:\s*([^\s\n]+)/m);
-		if (taskIdMatch) {
-			const id = taskIdMatch[1].trim();
-			// Authoritative parent-ledger lookup when parentSessionFile is readable on disk (covers hosted pi-web children).
-			if (discoveredParentFile && existsSync(discoveredParentFile)) {
-				try {
-					const lines = readFileSync(discoveredParentFile, "utf8").split("\n");
-					let latestLease: any = null;
-					for (const line of lines) {
-						if (!line.trim()) continue;
-						const parsed = JSON.parse(line);
-						if (parsed?.type === "custom" && parsed.customType === "team-child-lease" && parsed.data?.id === id) {
-							latestLease = parsed.data;
-						}
-					}
-					if (latestLease && Array.isArray(latestLease.writePaths)) {
-						const wp = latestLease.writePaths.filter((p: unknown): p is string => typeof p === "string");
-						const role = String(latestLease.role ?? "").toLowerCase();
-						return {
-							id,
-							writePaths: isCpProfile || role === "cp" ? [] : wp,
-							isReadOnly: isCpProfile || role === "cp" || wp.length === 0,
-						};
-					}
-				} catch {
-					// fall back to trailing parent-appended contract line
-				}
-			}
-			// Always pick the LAST contract line/header appended by the parent dispatcher, never forged lines in title/prose.
-			const scopeMatches = [...text.matchAll(/^SCOPE:\s*[^\s]+\s+role=(\S+)\s+readPaths=(\[[^\]]*\])\s+writePaths=(\[[^\]]*\])/gm)];
-			const scopeMatch = scopeMatches.at(-1);
-			const roleMatches = [...text.matchAll(/^Role:\s*([^\s\n]+)/gm)];
-			const roleMatch = roleMatches.at(-1);
-			const role = (scopeMatch?.[1] || roleMatch?.[1] || "").trim().toLowerCase();
-			if (isCpProfile || role === "cp") {
-				return { id: id || "cp-readonly", writePaths: [], isReadOnly: true };
-			}
-			const jsonPaths = (raw: string): string[] => {
-				try {
-					const parsed = JSON.parse(raw);
-					return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string") : [];
-				} catch {
-					return [];
-				}
-			};
-			const writePathsMatches = [...text.matchAll(/^Write Paths:\s*([^\n]+)/gm)];
-			const writePathsMatch = writePathsMatches.at(-1);
-			const rawWritePaths = writePathsMatch ? writePathsMatch[1].trim() : "";
-			// The contract line wins; the legacy text fallback only applies when it is absent.
-			const writePaths = scopeMatch
-				? jsonPaths(scopeMatch[3])
-				: (!rawWritePaths || rawWritePaths.toLowerCase() === "none" ? [] : rawWritePaths.split(",").map(s => s.trim()).filter(Boolean));
-			const isReadOnly = writePaths.length === 0;
-			return { id, writePaths, isReadOnly };
-		}
+		const taskIdMatch = /^TEAM_TASK:\s*([^\s\n]+)/m.exec(text); if (!taskIdMatch) continue;
+		const id = taskIdMatch[1].trim(), current = fromParent(id); if (current) return current;
+		const scope = [...text.matchAll(/^SCOPE:\s*[^\s]+\s+role=(\S+)\s+readPaths=(\[[^\]]*\])\s+writePaths=(\[[^\]]*\])(?:\s+speculativeFileOnly=(true|false))?/gm)].at(-1);
+		const role = (scope?.[1] || [...text.matchAll(/^Role:\s*([^\s\n]+)/gm)].at(-1)?.[1] || "").toLowerCase();
+		if (isCpProfile || role === "cp") return { id, writePaths: [], isReadOnly: true, ...(scope?.[4] === "true" ? { speculativeFileOnly: true } : {}) };
+		let wp: string[] = [];
+		if (scope) { try { const parsed = JSON.parse(scope[3]); if (Array.isArray(parsed)) wp = parsed.filter((p: unknown): p is string => typeof p === "string"); } catch { return null; } }
+		else { const raw = [...text.matchAll(/^Write Paths:\s*([^\n]+)/gm)].at(-1)?.[1]?.trim() ?? ""; if (raw && raw.toLowerCase() !== "none") wp = raw.split(",").map(p => p.trim()).filter(Boolean); }
+		return { id, writePaths: wp, isReadOnly: !wp.length, ...(scope?.[4] === "true" ? { speculativeFileOnly: true } : {}) };
 	}
-	if (isCpProfile) {
-		return { id: "cp-readonly", writePaths: [], isReadOnly: true };
-	}
-	return null;
+	return isCpProfile ? { id: "cp-readonly", writePaths: [], isReadOnly: true } : null;
 }
 
 export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -2874,7 +2884,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	// tool_result handlers skip cost/observation so a duplicate is never charged or recorded twice.
 	const duplicateAgentCalls = new Map<string, { taskId: string; role: string; sessionId: string }>();
 	const duplicateAgentResults = new Set<string>();
-	let subagentAssignedTask: { id: string; writePaths: string[]; isReadOnly: boolean } | null = null;
+	let subagentAssignedTask: ChildTaskScope | null = null;
 	let warnedMissingBwrap = false;
 	const ctxStore: { current: ExtensionContext | null } = { current: null };
 	let toolLauncher: ((name: string, args: Record<string, unknown>, options?: any) => Promise<any>) | null = null;
@@ -2928,6 +2938,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	let isSubagentSession = false;
 	let hostedRole: Role | undefined;
 	let hostedAllowedTools: Set<string> | undefined;
+	let hostedBaseTools: string[] | undefined;
 	let parentSessionId = "";
 	const hostedCallTokens = new Map<string, string>();
 	const hostedCompleted = new Map<string, ChildCompletion>();
@@ -2964,26 +2975,23 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	function refreshHostedRole(ctx: any, prompt?: string): void {
 		if (!isSubagentSession) return;
 		const entries = ctx?.sessionManager?.getEntries?.() ?? [];
-		if (!subagentAssignedTask) {
-			const mergedEntries = prompt
-				? [...entries, { type: "message", message: { role: "user", content: prompt } }]
-				: entries;
-			subagentAssignedTask = detectSubagentTaskAssignment(mergedEntries as any[], ctx?.sessionManager?.getHeader?.()?.parentSession);
+		const merged = prompt ? [...entries, { type: "message", message: { role: "user", content: prompt } }] : entries;
+		subagentAssignedTask = detectSubagentTaskAssignment(merged, ctx?.sessionManager?.getHeader?.()?.parentSession) ?? subagentAssignedTask;
+		if (!hostedRole) {
+			const texts = merged.filter((entry: any) => entry.type === "message" && entry.message?.role === "user").map((entry: any) => typeof entry.message.content === "string" ? entry.message.content : (entry.message.content ?? []).map((part: any) => part.text ?? "").join("\n"));
+			for (const text of texts.reverse()) {
+				const marker = /^PI_TEAMS_HOST_ROLE:[ \t]*([a-z]+)[ \t]*(?:\r?\n|$)/.exec(text); if (!marker) continue;
+				hostedRole = normalizeRole(marker[1]) ?? undefined;
+				hostedBaseTools = [...(hostedRole ? readAgentProfile(hostedRole, dir)?.tools ?? [] : [])]; break;
+			}
 		}
-		if (hostedRole) return;
-		const texts = entries.filter((e: any) => e.type === "message" && e.message?.role === "user").map((e: any) => typeof e.message.content === "string" ? e.message.content : (e.message.content ?? []).map((p: any) => p.text ?? "").join("\n"));
-		if (prompt) texts.push(prompt);
-		for (const text of texts) {
-			const marker = /^PI_TEAMS_HOST_ROLE:\s*([a-z]+)\s*$/m.exec(text);
-			if (!marker) continue;
-			hostedRole = normalizeRole(marker[1]) ?? undefined;
-			const profile = hostedRole ? readAgentProfile(hostedRole, dir) : null;
-			const forceReadOnlyRole = hostedRole === "cp" || (hostedRole === "ayton" && (!subagentAssignedTask || subagentAssignedTask.isReadOnly));
-			hostedAllowedTools = new Set((profile?.tools ?? []).filter(t => !(forceReadOnlyRole && ["write", "edit", "file_write", "file_edit"].includes(t))));
-			if (typeof pi.setActiveTools === "function") pi.setActiveTools([...hostedAllowedTools]);
-			if (forceReadOnlyRole && !subagentAssignedTask) subagentAssignedTask = { id: `${hostedRole}-readonly`, writePaths: [], isReadOnly: true };
-			break;
-		}
+		if (!hostedRole) return;
+		const readonly = hostedRole === "cp" || subagentAssignedTask?.isReadOnly === true || (hostedRole === "ayton" && !subagentAssignedTask);
+		const allowed = (hostedBaseTools ?? []).filter(tool => !(readonly && ["write", "edit", "file_write", "file_edit"].includes(tool)));
+		try { hostedAllowedTools = new Set(allowed.length ? restrictSpeculativeTools(allowed, subagentAssignedTask ?? undefined) : []); }
+		catch { hostedAllowedTools = new Set(); } // Invalid role masks remain a child with zero capabilities.
+		if (typeof pi.setActiveTools === "function") pi.setActiveTools([...hostedAllowedTools]);
+		if (readonly && !subagentAssignedTask) subagentAssignedTask = { id: hostedRole + "-readonly", writePaths: [], isReadOnly: true };
 	}
 	pi.on("before_agent_start", (event, ctx) => {
 		refreshHostedRole(ctx, event.prompt);
@@ -3238,7 +3246,21 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				addBacklog(state.ledger, state.goal.nextTasks);
 			}
 		}
+		const capabilities = currentTransportCapabilities();
+		state.transportCapabilities = capabilities;
+		configureLedgerRuntime(state.ledger, { cwd: ctxStore.current?.cwd ?? process.cwd(), enableArtifactReadyDep: cfg.enableArtifactReadyDep, worktree: capabilities.worktree });
 		return state.ledger;
+	}
+	function currentTransportCapabilities(): TransportCapabilities { return hasHostTools() ? hostedTransportCapabilities() : nativeTransportCapabilities(HAS_BWRAP); }
+	function currentDeliveryFingerprint(task: WorkTask, cwd: string): string | undefined { return task._gateAggregateFor ? gateReviewFingerprint(board(), task) : artefactFingerprint(cwd, task.writePaths); }
+	function reconcileDeliveryGraph(cwd: string): boolean {
+		const prior = board().tasks.filter(task => task._finishedDelivery?.deliveryVersion === deliveryVersionOf(task)).map(task => structuredClone(task));
+		let changed = reconcileSpeculativeInputs(board());
+		changed = reconcilePendingSettlements(board(), { fingerprint: task => { try { return currentDeliveryFingerprint(task, cwd); } catch { return undefined; } } }) || changed;
+		changed = refreshPhaseGates(board()) || changed;
+		// Only a proven finished prior delivery may release its old lease after core stale reset clears identity.
+		for (const task of prior) { const current = board().tasks.find(next => next.id === task.id); if (current && current.runId !== task.runId) releaseFinishedAttempt(task); }
+		return changed;
 	}
 
 	// External execution is session-wide: navigating a branch must not undo a live child lease.
@@ -3324,7 +3346,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	function heldConflict(task: WorkTask, allowCurrentLiveAttempt = false): boolean {
 		return [...leases.values()].some(other => liveWork(other.status)
 			&& !isLeaseSettledOnBoard(other)
-			&& (other.id === task.id || taskConflict(task, other))
+			&& (other.id === task.id || taskConflict(task, other, board()))
 			&& !(other.id !== task.id && reviewingReadAllowed(task, other))
 			&& !(allowCurrentLiveAttempt && liveWork(task.status) && other.runId === task.runId));
 	}
@@ -3340,7 +3362,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	}
 	function nextActionForScopeHold(holder: WorkTask): string {
 		if (holder.status === "reviewing") {
-			const revId = reviewerTaskId(holder.id);
+			const revId = reviewerTaskId(holder.id, board());
 			const rev = board().tasks.find(t => t.id === revId);
 			if (rev && (rev.status === "ready" || rev.status === "queued") && !rev.runId) {
 				return `Next: dispatch ${revId} (or wait up to ${REVIEW_STALE_MS / 60_000}m for stale reclaim).`;
@@ -3364,7 +3386,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	function describeScopeHold(task: WorkTask): string | undefined {
 		for (const other of leases.values()) {
 			if (!liveWork(other.status) || isLeaseSettledOnBoard(other)) continue;
-			if (!(other.id === task.id || taskConflict(task, other))) continue;
+			if (!(other.id === task.id || taskConflict(task, other, board()))) continue;
 			if (other.id !== task.id && reviewingReadAllowed(task, other)) continue;
 			const path = other.id === task.id ? (task.writePaths[0] || other.writePaths[0] || "(same task)") : sharedConflictPath(task, other);
 			const since = other.dispatchedAt ?? "unknown";
@@ -3373,7 +3395,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		for (const other of board().tasks) {
 			if (other.id === task.id) continue;
 			if (!scopeBlockingLive(board(), other)) continue;
-			if (!taskConflict(task, other) || reviewingReadAllowed(task, other)) continue;
+			if (!taskConflict(task, other, board()) || reviewingReadAllowed(task, other)) continue;
 			const path = sharedConflictPath(task, other);
 			const since = other.dispatchedAt ?? "unknown";
 			return `${humanTaskLabel(other)} (${other.status}, since ${since}) holds ${describeConflictMode(task, other)} ${path}. ${nextActionForScopeHold(other)}`;
@@ -3381,14 +3403,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		return undefined;
 	}
 	function unfinishedDependencyIds(task: WorkTask): string[] {
-		return task.dependsOn.filter(id => {
-			const dep = board().tasks.find(t => t.id === id);
-			if (!dep) return true;
-			if (task.parentTaskId === dep.id || task.id === reviewerTaskId(dep.id)) {
-				return !(dep.status === "reported" || dep.status === "reviewing" || dep.status === "done");
-			}
-			return dep.status !== "done";
-		});
+		return task.dependsOn.filter(dep => dependencyBlockers(board(), { ...task, dependsOn: [dep] }).length > 0).map(dependencyId);
 	}
 	function dispatchBlockReason(workId: string, role: string, task: WorkTask | undefined): string {
 		if (!task) {
@@ -3421,7 +3436,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			} else if (task.status === "running") {
 				hint = `Already running${task.sessionId ? ` (sessionId=${task.sessionId})` : ""}. Wait for completion or call get_subagent_result instead of re-dispatching.`;
 			} else if (task.status === "reported" || task.status === "reviewing") {
-				const revId = reviewerTaskId(task.id);
+				const revId = reviewerTaskId(task.id, board());
 				hint = `Already delivered (${task.status}). Dispatch/await reviewer ${revId} or settle ${workId} via team_tasks update.`;
 			} else if (task.status === "blocked" || task.status === "failed") {
 				hint = `Fix: transition ${workId} back to status="ready" via team_tasks update (with evidence & reason), or register a replacement task.`;
@@ -3509,9 +3524,9 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				if (t.runId && t.completedNotifiedRunId === t.runId) return false;
 				const needsEvidence = !(t.evidence && t.evidence.length > 0);
 				// Batch 1 §1.4: unified review policy — one decision path instead of parallel ad-hoc rules.
-				const policy = decideReviewPolicy(t.role, t);
+				const policy = decideReviewPolicy(t.role, t, board());
 				const needsReviewer = !isReviewTask(t) && policy.spawnReviewerOnDelivery
-					&& !board().tasks.some(r => r.id === reviewerTaskId(t.id) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
+					&& !board().tasks.some(r => r.id === reviewerTaskId(t.id, board()) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
 				return needsEvidence || needsReviewer;
 			});
 			if (tasks.length === 0) return;
@@ -3577,7 +3592,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		for (const task of runningTasks) {
 			const isRevTask = task.id.startsWith("W-rev-") || !!task.parentTaskId;
 			if (task.status === "reported" && !isRevTask) {
-				const existingRev = board().tasks.find(t => t.id === reviewerTaskId(task.id) && t.reviewedDeliveryVersion === deliveryVersionOf(task));
+				const existingRev = board().tasks.find(t => t.id === reviewerTaskId(task.id, board()) && t.reviewedDeliveryVersion === deliveryVersionOf(task));
 				if (existingRev) {
 					// Already has a reviewer for this delivery. Only re-arm "reviewing" if the review hold
 					// is genuinely active right now; never ping-pong with reclaimStaleReviews().
@@ -3615,6 +3630,9 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					dirty = true;
 					continue;
 				}
+				// Freeze the receipt envelope from the matching persisted dispatch lease, never by
+				// stamping a freshly requeued review slot with a previous child's report.
+				const dispatchOrigin = isRevTask ? reviewOriginFromDispatchLease(task, task.runId ? leases.get(task.runId) : undefined) : undefined;
 				syncLease(task.runId, task.sessionId, "reported");
 				if (observeTask(board(), task.runId, task.sessionId, "reported")) dirty = true;
 				if (probe.report) {
@@ -3666,7 +3684,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					// Capture the delivery the reviewer was queued for: a drifted verdict must not touch the
 					// lease of a newer attempt of the same task.
 					const deliveredVersion = deliveryVersionOf(workerTask);
-					const pinnedDelivery = revTask?.reviewedDeliveryVersion ?? deliveredVersion;
+					const pinnedDelivery = dispatchOrigin?.deliveryVersion ?? revTask?.reviewedDeliveryVersion ?? deliveredVersion;
 					const applied = recordReview(board(), {
 						reviewTaskId: task.id,
 						workerTaskId: workerTask.id,
@@ -3677,15 +3695,16 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						raw: reportText,
 						parsed: parsed.parsed,
 						reasons,
-						deliveryVersion: revTask?.reviewedDeliveryVersion ?? deliveryVersionOf(workerTask),
+						deliveryVersion: dispatchOrigin?.deliveryVersion ?? revTask?.reviewedDeliveryVersion ?? deliveryVersionOf(workerTask),
 						evidenceAudit: audit,
-						reviewerSessionId: task.sessionId,
-						reviewerRunId: task.runId,
+						reviewerSessionId: dispatchOrigin?.reviewerSessionId ?? task.sessionId,
+						reviewerRunId: dispatchOrigin?.reviewerRunId ?? task.runId,
+						attemptId: dispatchOrigin?.attemptId,
 						reviewerRole: task.role,
 						createdAt: new Date().toISOString(),
 					}, {
 						deliveryVersion: deliveryVersionOf(workerTask),
-						fingerprint: artefactFingerprint(primaryCwd, workerTask.writePaths),
+						fingerprint: (() => { try { return currentDeliveryFingerprint(workerTask, primaryCwd) ?? "UNVERIFIABLE_CURRENT_DELIVERY"; } catch { return "STALE_GATE_OR_DEPENDENCY_FINGERPRINT"; } })(),
 						reworkBrakeDefault: cfg.reworkBrakeDefault, reworkBrakeExplicit: cfg.reworkBrakeExplicit,
 					});
 					syncLease(applied.reviewTask.runId, applied.reviewTask.sessionId, applied.reviewTask.status as any);
@@ -3698,7 +3717,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					// Batch 2 §2.1: a report beyond the inline clipping budget is never silently truncated —
 					// the tail lives in a durable artifact file and the reference stays in evidence.
 					let fullReportPath: string | undefined;
-					if (fullReportText.length > REPORT_INLINE_CLIP) {
+					if (fullReportText) {
 						try {
 							fullReportPath = persistFullReportArtifact(task, fullReportText);
 						} catch (err) {
@@ -3732,6 +3751,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						});
 						if (extracted.commands.length || extracted.executions?.length || extracted.artifacts.length || extracted.fullReportPath) {
 							task.structuredEvidence = mergeStructuredEvidence(task.structuredEvidence, extracted);
+							if (probe.cleanExit === true && fullReportPath) recordArtifactPublication(board(), task, (ctx as any)?.cwd || process.cwd(), true);
 							if (fullReportPath && !(task.evidence ?? []).some(e => typeof e === "string" && e.includes(fullReportPath!))) {
 								// R1(rework-H1) fix: the durable artifact pointer must NEVER be dropped by the
 								// bounding slice. Stale artifact lines are removed first and the newest pointer
@@ -3765,7 +3785,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						}
 					}
 					// One review-policy SSOT controls receipt, automatic settlement and the manual done gate.
-					const policy = decideReviewPolicy(task.role, task);
+					const policy = decideReviewPolicy(task.role, task, board());
 					const openReview = (advisory: boolean) => {
 						const verdicted = alreadyVerdicted(task);
 						const reviewer = createReviewerTask(board(), task, task.reviewerRole, artefactFingerprint(task.worktreePath || (ctx as any)?.cwd || process.cwd(), task.writePaths));
@@ -3775,11 +3795,12 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						dirty = true;
 					};
 					if (policy.automaticSettlement) {
-						const accepted = isDeterministic(task) && probe.cleanExit === true && Boolean(fullReportText)
+						const accepted = isDeterministic(task, board()) && probe.cleanExit === true && Boolean(fullReportText)
 							&& autoAcceptTask(board(), task.id, [resolvedReportText], {
 								cleanExit: true, deliveryVersion: deliveryVersionOf(task), cwd: (ctx as any)?.cwd || process.cwd(),
 							});
 						if (accepted) { writeLease(task); dirty = true; }
+						else if (task._pendingSettlement) { if (probe.completed && probe.cleanExit === true) releaseFinishedAttempt(task); dirty = true; }
 						else openReview(false); // hybrid/unverified/failed machine assertions never auto-settle
 					} else if (!policy.spawnReviewerOnDelivery) {
 						const awaiting = `Review-exempt delivery awaiting parent acceptance (Head Coach Williams): verify the report evidence, then team_tasks update ${task.id} status="done".`;
@@ -3809,6 +3830,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				}
 			}
 		}
+		if (reconcileDeliveryGraph((ctx as any)?.cwd || process.cwd())) dirty = true;
 		if (dirty) persist();
 	}
 
@@ -3873,7 +3895,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	}
 	/** Provision before readyTasks rejects scope-blocked writers. A selector authorizes ONLY that manual task. */
 	function autoProvisionWorktreesForReadyTasks(ctx: any, explicitTaskId?: string): void {
-		if (!cfg.autoWorktreeOnConflict) return;
+		if (!cfg.autoWorktreeOnConflict || !currentTransportCapabilities().worktree) return;
 		let changed = false;
 		for (const task of board().tasks) {
 			if (explicitTaskId ? task.id !== explicitTaskId : task.manualDispatch) continue;
@@ -3882,10 +3904,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			if (task.sessionId || programmaticDispatches.has(task.id)
 				|| [...leases.values()].some(other => other.id === task.id && liveWork(other.status) && !isLeaseSettledOnBoard(other))) continue;
 			if (unfinishedDependencyIds(task).length || reviewDispatchOwnershipProblem(board(), task)) continue;
-			const blockers = board().tasks.filter(other => other.id !== task.id && scopeBlockingLive(board(), other) && taskConflict(task, other));
+			const blockers = board().tasks.filter(other => other.id !== task.id && scopeBlockingLive(board(), other) && taskConflict(task, other, board()));
 			// Cross-session leases are equally authoritative; isolation must not erase their resource locks.
 			for (const other of leases.values()) {
-				if (other.id !== task.id && liveWork(other.status) && !isLeaseSettledOnBoard(other) && taskConflict(task, other)) blockers.push(other);
+				if (other.id !== task.id && liveWork(other.status) && !isLeaseSettledOnBoard(other) && taskConflict(task, other, board())) blockers.push(other);
 			}
 			if (!autoWorktreeEligible(task, blockers)) continue;
 			try {
@@ -3968,6 +3990,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const hosted = resume ? usesHostedTransport(resume) : hasHostTools();
 		const parsedTaskId = /^TEAM_TASK:\s*(W-[A-Za-z0-9_.-]+)/m.exec(prompt)?.[1];
 		const scopedTask = task ?? (parsedTaskId ? board().tasks.find(t => t.id === parsedTaskId) : undefined);
+		if (resume && scopedTask && isReviewTask(scopedTask)) {
+			const allowed = new Set([scopedTask.sessionId, scopedTask._gateReviewSessionId, ...(board().reviewRecords ?? []).filter(record => record.reviewTaskId === scopedTask.id || (scopedTask.parentTaskId && record.workerTaskId === scopedTask.parentTaskId)).map(record => record.reviewerSessionId)].filter(Boolean));
+			if (!allowed.has(resume)) throw new Error(`${scopedTask.id}: reviewer resume must belong to this exact review lane; architecture-consult/other-task CP contexts are forbidden.`);
+		}
 		const transportProblem = worktreeTransportProblem(scopedTask, resume, ctx);
 		if (transportProblem) throw new Error(transportProblem);
 		if (!runs.some(r => r.taskId === runId)) {
@@ -3983,6 +4009,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			model: typeof params.model === "string" ? params.model : undefined,
 			thinking: typeof params.thinking === "string" ? params.thinking : undefined,
 			run_id: runId, wait_timeout: typeof params.wait_timeout === "number" ? params.wait_timeout : undefined,
+			scope: scopedTask ? { id: scopedTask.id, writePaths: [...scopedTask.writePaths], isReadOnly: role === "cp" || scopedTask.declaredReadOnly === true || scopedTask.writePaths.length === 0, speculativeFileOnly: hasArtifactReadyDependencies(scopedTask) } : undefined,
 		}, hostedOptions(ctx), signal) : await launchNativeSubagent({
 			subagent_type: role,
 			prompt,
@@ -3992,7 +4019,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			model: typeof params.model === "string" ? params.model : undefined,
 			thinking: typeof params.thinking === "string" ? params.thinking : undefined,
 			run_id: typeof params.run_id === "string" ? params.run_id : undefined,
-			scope: scopedTask ? { id: scopedTask.id, writePaths: [...scopedTask.writePaths], isReadOnly: role === "cp" || scopedTask.writePaths.length === 0 } : undefined,
+			scope: scopedTask ? { id: scopedTask.id, writePaths: [...scopedTask.writePaths], isReadOnly: role === "cp" || scopedTask.declaredReadOnly === true || scopedTask.writePaths.length === 0, speculativeFileOnly: hasArtifactReadyDependencies(scopedTask) } : undefined,
 		}, runnerOptions, signal);
 
 		if (record && outcome.sessionId) {
@@ -4202,7 +4229,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const actionableReported = openTasks.filter(t => {
 				if (t.status !== "reported") return false;
 				if (isReviewTask(t)) return true;
-				const rev = openTasks.find(r => r.id === reviewerTaskId(t.id) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
+				const rev = openTasks.find(r => r.id === reviewerTaskId(t.id, board()) && r.reviewedDeliveryVersion === deliveryVersionOf(t));
 				return !(rev && (rev.status === "ready" || rev.status === "running" || rev.status === "queued"));
 			});
 			if (actionableReported.length > 0) {
@@ -4614,7 +4641,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					if (task.id.startsWith("W-rev-") || Boolean(task.parentTaskId)) {
 						const workerId = task.parentTaskId || task.id.replace(/^W-rev-/, "W-");
 						const workerTarget = board().tasks.find(t => t.id === workerId);
-						if (workerTarget) reviewBlock = `\n\n${buildReviewContract(task, workerTarget)}`;
+						if (workerTarget) reviewBlock = `\n\n${buildReviewContract(task, workerTarget, board(), (ctx as any)?.cwd || process.cwd())}`;
 					}
 					const safeTitle = sanitizePromptDirectiveText(task.title);
 					// Batch 1 §1.3: the LATEST mutable brief is injected at dispatch time; acceptance stays the hard contract.
@@ -4637,7 +4664,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					const deliverablesBlock = Array.isArray(task.deliverables) && task.deliverables.length
 						? `\nDeliverables (produce these exact files first — the machine audit verifies each exists, non-empty, written during THIS attempt):\n${task.deliverables.map((d: string) => `- ${sanitizePromptDirectiveText(d)}`).join("\n")}`
 						: "";
-					const prompt = `TEAM_TASK: ${task.id}\nGoal: ${safeTitle}\nRole: ${role}\nRead Paths: ${task.readPaths.join(", ") || "none"}\nWrite Paths: ${task.writePaths.join(", ") || "none"}\nAcceptance Criteria:\n${task.acceptance.map((a: string) => `- ${sanitizePromptDirectiveText(a)}`).join("\n")}${deliverablesBlock}${briefBlock}${steerBlock}${reviewBlock}\n\n${buildTaskContract(task.id, task)}`;
+					const prompt = `TEAM_TASK: ${task.id}\nGoal: ${safeTitle}\nRole: ${role}\nRead Paths: ${task.readPaths.join(", ") || "none"}\nWrite Paths: ${task.writePaths.join(", ") || "none"}\nAcceptance Criteria:\n${task.acceptance.map((a: string) => `- ${sanitizePromptDirectiveText(a)}`).join("\n")}${deliverablesBlock}${briefBlock}${steerBlock}${reviewBlock}\n\n${buildTaskContract(task.id, task, (ctx as any)?.cwd || process.cwd())}`;
 					
 					const rawCallRes = await executeFn("Agent", {
 						subagent_type: role,
@@ -4847,6 +4874,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			}
 		}
 		try {
+			// Evidence continuity only: persist clean current-attempt SHAs BEFORE existing safe GC
+			// may remove both the integrated source tree and branch. No cleanup eligibility changes.
+			if (!dryRun) {
+				const before = JSON.stringify(tasks.map(task => task._worktreeCommitProof));
+				for (const task of tasks) captureWorktreeCommitProof(task, repoCwd || process.cwd());
+				if (before !== JSON.stringify(tasks.map(task => task._worktreeCommitProof))) { if (state.ledger) state.ledger.revision++; persist(); }
+			}
 			const res = cleanupSafeWorktrees(repoCwd || process.cwd(), {
 				tasks,
 				extraProtectedPaths,
@@ -4935,6 +4969,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const childGcPreview = parentSessionId ? runChildSessionGc(true, true) : null;
 		const wtAudit = auditWorktrees(cwd, { tasks: state.ledger?.tasks ?? [], nowMs: now });
 		const report = diagnoseTeamHealth({
+			transportCapabilities: currentTransportCapabilities(),
 			enabled: state.enabled,
 			cwd,
 			ledger: state.ledger,
@@ -5328,17 +5363,25 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		try {
 			const entries = ctx.sessionManager.getEntries() as Array<{ customType?: string; data?: any }>;
 			isSubagentSession = entries.some(e => e?.customType === "pi-web:subagent" || (e?.customType === "pi-web.subsession.spawned" && e.data?.spawnedSessionId === parentSessionId));
-			refreshHostedRole(ctx);
 		} catch {
 			isSubagentSession = false;
+		}
+		try { refreshHostedRole(ctx); } catch {
+			// Role/config failures can NEVER turn a known child into a parent with orchestration rights.
+			if (isSubagentSession) {
+				hostedAllowedTools = new Set();
+				subagentAssignedTask = { id: subagentAssignedTask?.id ?? "unverified-child-scope", writePaths: [], isReadOnly: true };
+				if (typeof pi.setActiveTools === "function") pi.setActiveTools([]);
+			}
 		}
 		runs = [];
 		const restoredMeta = restoreFromSession(ctx);
 		loadRecoveredKeys(activeEntries(ctx));
 		loadLeases(ctx);
-		if (state.enabled && !isSubagentSession && (!state.ledger || (restoredMeta.hasSavedState && restoredMeta.reconciled))) {
-			if (!state.ledger) board();
-			persist();
+		if (state.enabled && !isSubagentSession) {
+			const missingLedger = !state.ledger, priorCapabilities = JSON.stringify(state.transportCapabilities);
+			board(); // Transport/cwd facts are refreshed even when a restored ledger needs no repair.
+			if (missingLedger || (restoredMeta.hasSavedState && restoredMeta.reconciled) || priorCapabilities !== JSON.stringify(state.transportCapabilities)) persist();
 		}
 
 		const flagOn = (() => {
@@ -5478,7 +5521,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			pendingTurnReports.set(reportKeyFor(report), report);
 		}
 		const goalPart = state.goal && state.goal.status === "active" ? `\n\n${buildGoalPolicy(cfg)}` : "";
-		const systemPrompt = `${event.systemPrompt}\n\n${buildPolicy(state.mode, cfg)}${goalPart}`;
+		const systemPrompt = `${event.systemPrompt}\n\n${buildPolicy(state.mode, cfg, currentTransportCapabilities())}${goalPart}`;
 		if (recovered.length === 0 && inlineNotices.length === 0) return { systemPrompt };
 		if (recovered.length === 0) {
 			const message = inlineNotices.length === 1
@@ -5567,6 +5610,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 		if (isSubagentSession) {
 			refreshHostedRole(ctx);
+			if (subagentAssignedTask?.speculativeFileOnly && !["read", "grep", "find", "ls", "edit", "write"].includes(toolName)) return { block: true, reason: "artifact_ready is file-only: bash/MCP/network/execution/device/wrapper/session tools are forbidden; use a separate accepted-edge verifier." };
 			if (hostedAllowedTools && !hostedAllowedTools.has(toolName)) return { block: true, reason: `Hosted ${hostedRole ?? "unknown"} child may only use its assigned role tools; ${toolName} is not allowed.` };
 			if (!subagentAssignedTask && ctx?.sessionManager) {
 				try {
@@ -5822,7 +5866,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			if ((scoped.id.startsWith("W-rev-") || Boolean(scoped.parentTaskId)) && !prompt.includes("[CANONICAL REVIEW CONTRACT")) {
 				const workerId = scoped.parentTaskId || scoped.id.replace(/^W-rev-/, "W-");
 				const workerTarget = board().tasks.find(t => t.id === workerId);
-				if (workerTarget) reviewBlock = `\n\n${buildReviewContract(scoped, workerTarget)}`;
+				if (workerTarget) reviewBlock = `\n\n${buildReviewContract(scoped, workerTarget, board(), (ctx as any)?.cwd || process.cwd())}`;
 			}
 			// The child-side write guard reads its scope from the prompt; a manually dispatched
 			// task must carry the ledger's scope or the child is treated as read-only.
@@ -5846,9 +5890,9 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const steerBlock = pendingSteers.length
 				? `\nPending parent steering (recorded after your last dispatch — apply these now):\n${pendingSteers.map(m => `- ${sanitizePromptDirectiveText(m)}`).join("\n")}`
 				: "";
-			input.prompt = `${cleanPrompt}${manualBriefBlock}${steerBlock}${reviewBlock}\nRole: ${role}\nRead Paths: ${scoped.readPaths.join(", ") || "none"}\nWrite Paths: ${scoped.writePaths.join(", ") || "none"}\n\n${buildTaskContract(taskId, { ...scoped, role })}`;
+			input.prompt = `${cleanPrompt}${manualBriefBlock}${steerBlock}${reviewBlock}\nRole: ${role}\nRead Paths: ${scoped.readPaths.join(", ") || "none"}\nWrite Paths: ${scoped.writePaths.join(", ") || "none"}\n\n${buildTaskContract(taskId, { ...scoped, role }, (ctx as any)?.cwd || process.cwd())}`;
 		} else {
-			input.prompt = `${prompt}\n\n${buildTaskContract(taskId)}`;
+			input.prompt = `${prompt}\n\n${buildTaskContract(taskId, undefined, (ctx as any)?.cwd || process.cwd())}`;
 		}
 
 		state.calls[role] += 1;
@@ -6192,13 +6236,19 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				tasks: { type: "array", items: { type: "object", properties: {
 					id: { type: "string" }, title: { type: "string" }, role: { type: "string", enum: [...ROLES, "parent"] },
 					stage: { type: "string", enum: ["draft", "publish"], description: "Use draft to register work awaiting an external prerequisite such as integration or deployment. Draft work starts only after action publish." },
-					requestIds: { type: "array", items: { type: "string" } }, dependsOn: { type: "array", items: { type: "string" } },
+					requestIds: { type: "array", items: { type: "string" } }, dependsOn: { type: "array", items: TASK_DEPENDENCY_SCHEMA },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
 					declaredReadOnly: { type: "boolean", description: "Read-only scouting/analysis; writePaths must be empty. SSOT exempts it unless independent review is explicitly requested." },
 					readMode: { type: "string", enum: ["strict", "snapshot"], description: "strict waits for writers; snapshot tolerates in-flight changes for read-only reconnaissance." },
 					sharedResources: { type: "array", items: { type: "string" }, description: "Exclusive resources such as devices, ports, deployment targets and databases; worktrees never isolate them." },
 					isolation: { type: "string", enum: ["worktree", "none"], description: "Task-owned workspace isolation; Native only. Integration and safe cleanup remain obligations." },
 					scouting: { type: "boolean", description: "Register a read-only scout and draft intent task; amend/publish after paths are known." },
+					kind: { type: "string", enum: ["work", "gate"], description: "work by default; gate is one strict read-only CP phase review with engine-owned evidence aggregation." },
+					gateId: { type: "string", description: "Existing Phase Gate membership; register before dispatch. Explicit llm/reviewerRole remains blocking." },
+					gateTaskIds: { type: "array", items: { type: "string" }, description: "Gate work-slice members; accepted integration/QA are optional dependencies." },
+					gateCheckCommand: { type: "string", description: "Optional exact harness-observed exit-0 command from accepted primary-workspace QA/build begun after current code writes." },
+					gateFixFor: { type: "string", description: "Append targeted repair for an actual unresolved Gate defect, preserving the accepted original slice." },
+					artifactReadyReversible: { type: "boolean", description: "Explicit file-only authoring authorization: Ayton tests/artifacts or Cameron documentation, never execution, resources, worktrees or deployment." },
 					acceptance: { type: "array", items: { type: "string" } },
 					deliverables: { type: "array", items: { type: "string" }, description: "v1.3.1 deliverables-first: exact output file paths this task owes. Each must be covered by writePaths and becomes a machine artifact: acceptance criterion (freshness-audited within the attempt window), and the dispatch prompt instructs the child to produce them first." },
 					brief: { type: "string", description: "Optional mutable working brief injected into dispatch/resume prompts. Acceptance remains the hard verification contract; amend briefs via action \"amend\"." },
@@ -6216,7 +6266,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					id: { type: "string" }, brief: { type: "string" }, acceptance: { type: "array", items: { type: "string" } },
 					requestIds: { type: "array", items: { type: "string" }, description: "Link this existing task to open requests. This changes bookkeeping only and preserves the execution scope." },
 					readPaths: { type: "array", items: { type: "string" } }, writePaths: { type: "array", items: { type: "string" } },
-					title: { type: "string" }, dependsOn: { type: "array", items: { type: "string" } },
+					title: { type: "string" }, dependsOn: { type: "array", items: TASK_DEPENDENCY_SCHEMA },
+					deliverables: { type: "array", items: { type: "string" }, description: "Exact outputs; amendments revalidate writePaths coverage, freshness contract and scope conflicts." },
+					gateId: { type: "string" }, gateTaskIds: { type: "array", items: { type: "string" } }, gateCheckCommand: { type: "string" }, gateFixFor: { type: "string" },
+					artifactReadyReversible: { type: "boolean" },
 					retryAsRework: { type: "boolean" }, publish: { type: "boolean", description: "Publish a fully specified draft/scouting task after amendment validation." }, reason: { type: "string" }, evidence: { type: "array", items: { type: "string" } },
 				}, required: ["id", "reason", "evidence"] } },
 				steers: { type: "array", items: { type: "object", properties: {
@@ -6381,7 +6434,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						const skipLease = target && !liveWork(target.status) && !ownLiveLease && isMetadataSettlementTransition(target.status, update.status as never);
 						if (target && !skipLease && heldConflict(target, true)) {
 							const hold = describeScopeHold(target);
-							const holders = [...leases.values()].filter(l => liveWork(l.status) && !isLeaseSettledOnBoard(l) && (l.id === target.id || taskConflict(target, l))).map(l => l.id);
+							const holders = [...leases.values()].filter(l => liveWork(l.status) && !isLeaseSettledOnBoard(l) && (l.id === target.id || taskConflict(target, l, board()))).map(l => l.id);
 							throw new Error(`${target.id}: A still-live child owns this task/scope on another branch. Reconcile that execution before updating.${hold ? ` Conflict: ${hold}` : ""} ${holders.length ? formatHolderRejection({ kind: "same-task", path: target.writePaths[0] || "(scope)", holderIds: [...new Set(holders)] }) : ""} Note: team_tasks update changes status/reason/evidence only (not readPaths/writePaths); use action "amend" for those.`);
 						}
 						reopenDeliveredAttempt(target, update);
@@ -6538,13 +6591,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						const probe = { ...target, writePaths: nextWrite, readPaths: nextRead };
 						for (const other of candidate.tasks) {
 							if (other.id === target.id || terminalWork(other.status) || !scopeBlockingLive(candidate, other)) continue;
-							if (!taskConflict(probe, other)) continue;
+							if (!taskConflict(probe, other, candidate)) continue;
 							if (reviewingReadAllowed(probe, other)) continue;
 							throw new Error(`amend ${target.id}: new scope conflicts with live task ${other.id} (${other.status}). ${formatHolderRejection({ kind: "write-write", path: other.writePaths[0] || nextWrite[0] || "(scope)", holderIds: [other.id] })}`);
 						}
 						for (const lease of leases.values()) {
 							if (lease.id === target.id || !liveWork(lease.status) || isLeaseSettledOnBoard(lease)) continue;
-							if (!taskConflict(probe, lease)) continue;
+							if (!taskConflict(probe, lease, candidate)) continue;
 							if (reviewingReadAllowed(probe, lease)) continue;
 							throw new Error(`amend ${target.id}: new scope conflicts with live lease of ${lease.id} (${lease.status}). ${formatHolderRejection({ kind: "write-write", path: lease.writePaths[0] || nextWrite[0] || "(scope)", holderIds: [lease.id] })}`);
 						}
