@@ -322,7 +322,8 @@ try {
 		state.ledger = ledger;
 		const h = harness([{ type: "custom", id: "seed", customType: "team-state", data: state }], async (_name, args) => {
 			if (String(args.prompt).includes("TEAM_TASK: W-prior")) {
-				return { isError: true, content: [{ type: "text" as const, text: "transport exploded" }], error: "transport exploded" };
+				// A genuine pre-launch rejection now carries proof; an opaque transport error is uncertain.
+				return { isError: true, content: [{ type: "text" as const, text: "transport exploded" }], error: "transport exploded", details: { launchAccepted: false } };
 			}
 			const sessionId = `auto-child-${++seq}`;
 			return { isError: false, content: [{ type: "text" as const, text: "started" }], details: { sessionId, subagentSessionId: sessionId, status: "running" } };

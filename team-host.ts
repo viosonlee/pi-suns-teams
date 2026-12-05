@@ -58,6 +58,8 @@ export interface HostedLaunchResult {
 	isError: boolean;
 	/** Host spawn/resume was invoked but its outcome was not confirmed; never auto-retry. */
 	launchUncertain?: boolean;
+	/** false only for rejection before spawn/manage was invoked. */
+	launchAccepted?: boolean;
 	error?: string;
 	reportText?: string;
 	completion?: ChildCompletion;
@@ -307,7 +309,7 @@ export async function launchHostedSubagent(params: AgentCallParams, options: Hos
 		const role = (optional(params.subagent_type) ?? "bridges").toLowerCase();
 		if (!/^[a-z][a-z0-9_-]*$/.test(role)) throw new Error("Invalid hosted role");
 		if (id && (optionalOverride(params.model) || optionalOverride(params.thinking))) throw new Error("manage_subsession resume cannot override model/thinking; omit inherited override fields");
-		if (signal?.aborted) return { sessionId: id, status: "failed", isError: true, error: "Launch canceled before host call" };
+		if (signal?.aborted) return { sessionId: id, status: "failed", isError: true, launchAccepted: false, error: "Launch canceled before host call" };
 		const profile = readAgentProfile(role, options.agentDir || getDefaultAgentDir());
 		if (!profile) throw new Error(`Missing agent profile for hosted role ${role}`);
 		const brief = typeof params.prompt === "string" ? params.prompt : "";
@@ -351,7 +353,7 @@ export async function launchHostedSubagent(params: AgentCallParams, options: Hos
 				error: diagnostic };
 		}
 		// Safe pre-host rejection only: no spawn/manage was called.
-		return { sessionId: identified ?? "", status: "failed", isError: true, error: diagnostic };
+		return { sessionId: identified ?? "", status: "failed", isError: true, launchAccepted: false, error: diagnostic };
 	}
 }
 

@@ -4789,6 +4789,40 @@ export interface StructuredEvidence {
 /** Inline evidence clipping budget, kept in lockstep with the extensions/team.ts ingestion path. */
 export const REPORT_INLINE_CLIP = 1800;
 
+/**
+ * A lease is an execution/scope index, never a second delivery ledger. Keep every field consumed by
+ * conflict, publication, review-origin and lifecycle guards; reports, executions and history remain
+ * complete on the authoritative WorkTask. Empty evidence preserves the existing WorkTask view used
+ * by observeTask/taskConflict without copying requeue tokens or reports into this index.
+ */
+export const CHILD_LEASE_FIELDS = [
+	"id", "title", "requestIds", "role", "dependsOn", "readPaths", "writePaths", "acceptance", "status", "reason",
+	"kind", "gateId", "gateTaskIds", "gateCheckCommand", "gateFixFor", "artifactReadyReversible",
+	"readMode", "declaredReadOnly", "sharedResources", "isolation", "worktreePath", "worktreeOwned", "worktreeBranch", "autoWorktreeFailedAt",
+	"runId", "sessionId", "dispatchedAt", "completedAt", "archivedAt", "executionTransport", "retryCount", "completedNotifiedRunId",
+	"parentTaskId", "reviewTier", "reviewerRole", "reviewAdvisory", "retiredInto", "retiredFrom", "autoAccept", "reviewedDeliveryVersion", "reviewAttemptId", "reviewEpoch", "reviewFingerprint", "reviewAttempts",
+	"manualDispatch", "manualDispatchReason", "manualDispatchAt", "stage", "queueNote",
+	"_finishedDelivery", "_artifactPublication", "_inputStale", "_dependencyPins", "_pendingSettlement", "_worktreeCommitProof", "_contractPath", "_contractHash",
+	"_gateAggregateFor", "_gateWorkspace", "_gateEpoch", "_gateManifestHash", "_gateManifestPath", "_gateManifestArtifactHash", "_gateBaseSha", "_gateReviewSessionId", "_gateAffectedTaskIds",
+	"deliverables",
+] as const satisfies readonly (keyof WorkTask)[];
+
+export type ChildLeaseRecord = WorkTask & { leaseVersion: 1; parentSessionId?: string; parentSessionFile?: string };
+
+export function projectChildLease(
+	task: WorkTask,
+	owner: { parentSessionId?: string; parentSessionFile?: string } = {},
+): ChildLeaseRecord {
+	const lease = { leaseVersion: 1, evidence: [] } as unknown as ChildLeaseRecord;
+	for (const key of CHILD_LEASE_FIELDS) {
+		if (task[key] !== undefined) (lease as unknown as Record<string, unknown>)[key] = structuredClone(task[key]);
+	}
+	const prior = task as WorkTask & { parentSessionId?: string; parentSessionFile?: string };
+	if (owner.parentSessionId ?? prior.parentSessionId) lease.parentSessionId = owner.parentSessionId ?? prior.parentSessionId;
+	if (owner.parentSessionFile ?? prior.parentSessionFile) lease.parentSessionFile = owner.parentSessionFile ?? prior.parentSessionFile;
+	return lease;
+}
+
 const COUNTS_RE = /(\d+)\s+(?:passed|passing)(?:\s*[,;/+]\s*(\d+)\s+fail(?:ed|ing)?)?/i;
 const FAIL_COUNTS_RE = /(\d+)\s+fail(?:ed|ing)?(?:\s*[,;/+]\s*(\d+)\s+pass(?:ed|ing)?)?/i;
 const TOTAL_COUNTS_RE = /(\d+)\s+tests?\b/i;
@@ -4924,7 +4958,7 @@ export function mergeStructuredEvidence(
 	for (const c of incoming.commands) {
 		const prev = commands.get(c.command);
 		commands.set(c.command, prev
-			? { ...prev, ...c, counts: { ...(prev.counts ?? {}), ...(c.counts ?? {}) }, exitCode: c.exitCode ?? prev.exitCode }
+			? { ...prev, ...c, ...(prev.counts || c.counts ? { counts: { ...(prev.counts ?? {}), ...(c.counts ?? {}) } } : {}), exitCode: c.exitCode ?? prev.exitCode }
 			: c);
 	}
 	const artifacts = [...new Set([...prior.artifacts, ...incoming.artifacts])];
@@ -4933,7 +4967,7 @@ export function mergeStructuredEvidence(
 	// most complete one and last-wins per command is preserved. Rows are only kept from the
 	// prior record when the fresh probe window yielded nothing (partial/clipped read).
 	const executions = incoming.executions?.length ? incoming.executions : prior.executions;
-	return {
+	const merged: StructuredEvidence = {
 		commands: [...commands.values()],
 		...(executions?.length ? { executions } : {}),
 		artifacts,
@@ -4942,6 +4976,16 @@ export function mergeStructuredEvidence(
 		sourceLength: incoming.sourceLength,
 		extractedAt: incoming.extractedAt,
 	};
+	// Re-reading an identical receipt is not a new fact. In particular, extractedAt must not turn
+	// every completion probe into a whole-task lease + delta append. All semantic fields, including
+	// ordered executions and artifact/source provenance, still participate in equality.
+	const { extractedAt: _priorTime, ...priorFacts } = prior;
+	const { extractedAt: _incomingTime, ...mergedFacts } = merged;
+	// Key order and omitted undefined fields can change after JSON restore; neither is a new fact.
+	const factsJson = (facts: unknown): string => JSON.stringify(facts, (_key, value) =>
+		value && typeof value === "object" && !Array.isArray(value)
+			? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+	return factsJson(priorFacts) === factsJson(mergedFacts) ? prior : merged;
 }
 
 /**

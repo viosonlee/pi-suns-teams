@@ -25,7 +25,7 @@ import {
 	buildChildLifecycleView, assessFullDispatchFailure, rollbackDispatchedBatchToDraft,
 	reviewDispatchOwnershipProblem, setManualDispatchHold, releaseManualDispatchHold,
 	isMetadataSettlementTransition, decideCancelAction, validateSteerTarget, amendTask, formatHolderRejection, preserveManualDispatchOnReadyReturn, decideReviewPolicy,
-	extractStructuredEvidence, mergeStructuredEvidence, prunableReportArtifacts, drainSettlementAllowed, computeAcceptanceAudit, acceptanceAuditLines, REPORT_INLINE_CLIP,
+	extractStructuredEvidence, mergeStructuredEvidence, projectChildLease, prunableReportArtifacts, drainSettlementAllowed, computeAcceptanceAudit, acceptanceAuditLines, REPORT_INLINE_CLIP,
 	humanTaskLabel, buildUserDecisionCard, uncoveredRequests, shouldWarnTrickle,
 	CONSECUTIVE_REWORK_BRAKE, CONSECUTIVE_REWORK_BRAKE_EXPLICIT, getReworkBrakeLimits,
 	type WorkTask, type WorkLedger, type TaskDep, configureLedgerRuntime, dependencyId, dependencyIds, dependencyBlockers, hasArtifactReadyDependencies, readStaticTaskContract, refreshPhaseGates, gateReviewFingerprint, recordArtifactPublication, captureWorktreeCommitProof, reconcileSpeculativeInputs, reconcilePendingSettlements,
@@ -1775,13 +1775,79 @@ export function persistFullReportArtifact(
 	const reportsDir = resolve(dir, "team-reports");
 	const prior = task.structuredEvidence?.fullReportPath;
 	if (prior && dirname(prior) === reportsDir) {
-		try { if (readFileSync(prior, "utf8") === reportText) return prior; } catch { /* regenerate a missing artifact */ }
+		try {
+			const stat = lstatSync(prior);
+			if (stat.isFile() && !stat.isSymbolicLink() && readFileSync(prior, "utf8") === reportText) return prior;
+		} catch { /* regenerate a missing or unsafe artifact */ }
 	}
 	mkdirSync(reportsDir, { recursive: true });
 	const safe = (value: string) => value.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);
 	const file = join(reportsDir, `${safe(task.id)}-${safe(task.runId ?? "run")}-${Date.now()}-${randomUUID().slice(0, 8)}.md`);
 	writeFileSync(file, reportText, { encoding: "utf8", mode: 0o600 });
 	return file;
+}
+
+export interface ReportEvidenceOptions {
+	cwd?: string;
+	agentDir?: string;
+	observedCommands?: string[];
+	observedFailures?: string[];
+	observedExecutions?: Array<{ command: string; exitCode: number }>;
+	cleanExit?: boolean;
+	terminalExitProof?: boolean;
+	now?: string;
+}
+
+const reportEvidenceReceipts = new WeakMap<WorkTask, { signature: string; evidence: WorkTask["structuredEvidence"]; artifactStamp: string }>();
+
+/**
+ * Deduplicate extraction, not safety checks. Callers still authenticate exit/attempt identity,
+ * verify live fingerprints and freshness, audit every delivery and reconcile dependency drift.
+ * A report hash alone is insufficient: execution order, exit proof, identity, cwd and artifact
+ * availability also belong to the receipt. Failed durable writes are never cached as success.
+ */
+export function ingestReportEvidence(
+	task: WorkTask,
+	reportText: string,
+	options: ReportEvidenceOptions = {},
+): { changed: boolean; fullReportPath?: string; error?: unknown } {
+	if (!reportText.trim()) return { changed: false };
+	const cwd = task.worktreePath || options.cwd || process.cwd();
+	const dir = options.agentDir ?? agentDir();
+	const signature = createHash("sha256").update(JSON.stringify({
+		id: task.id, runId: task.runId, sessionId: task.sessionId, dispatchedAt: task.dispatchedAt,
+		deliveryVersion: deliveryVersionOf(task), reviewAttemptId: task.reviewAttemptId, reviewEpoch: task.reviewEpoch,
+		cwd, dir, observedCommands: options.observedCommands, observedFailures: options.observedFailures,
+		observedExecutions: options.observedExecutions, cleanExit: options.cleanExit, terminalExitProof: options.terminalExitProof,
+	})).update(reportText).digest("hex");
+	const artifactStamp = (path: string | undefined): string => {
+		if (!path || dirname(path) !== resolve(dir, "team-reports")) return "";
+		try {
+			const stat = lstatSync(path);
+			return stat.isFile() && !stat.isSymbolicLink()
+				? JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]) : "";
+		} catch { return ""; }
+	};
+	const cached = reportEvidenceReceipts.get(task);
+	const stamp = artifactStamp(task.structuredEvidence?.fullReportPath);
+	if (cached && cached.signature === signature && cached.evidence === task.structuredEvidence && stamp && stamp === cached.artifactStamp) {
+		return { changed: false, fullReportPath: task.structuredEvidence?.fullReportPath };
+	}
+	let fullReportPath: string | undefined, error: unknown;
+	try { fullReportPath = persistFullReportArtifact(task, reportText, dir); } catch (err) { error = err; }
+	const extracted = extractStructuredEvidence(reportText, collectEvidenceRefs(reportText, cwd), {
+		observedCommands: options.observedCommands, observedFailures: options.observedFailures,
+		observedExecutions: options.observedExecutions, fullReportPath, now: options.now,
+	});
+	const prior = task.structuredEvidence;
+	if (extracted.commands.length || extracted.executions?.length || extracted.artifacts.length || extracted.fullReportPath) {
+		task.structuredEvidence = mergeStructuredEvidence(prior, extracted);
+	}
+	const committedStamp = artifactStamp(fullReportPath);
+	if (fullReportPath && committedStamp && !error) reportEvidenceReceipts.set(task, {
+		signature, evidence: task.structuredEvidence, artifactStamp: committedStamp,
+	});
+	return { changed: prior !== task.structuredEvidence, fullReportPath, ...(error ? { error } : {}) };
 }
 
 export interface CompletionNoticeInput {
@@ -3009,10 +3075,15 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	pi.registerFlag("team", { description: "启动时启用五人多 Agent 工作流", type: "boolean", default: false });
 
 	// SessionManager keeps data references in memory; freeze each historical snapshot by copying.
-	// For large ledgers (>32 KB), emit compact team-state-delta entries (~1-3 KB instead of 1-2 MB)
-	// so long-running sessions never suffer O(N^2) JSONL bloat or OOM on reload.
+	// Large boards use task-granularity deltas, which can still be large for genuine new evidence.
+	// Duplicate receipts must not create new facts; advance memoized state only after append succeeds.
 	let lastPersistedJson = "";
 	let lastPersistedState: TeamState | null = null;
+	let persistNeedsRetry = false;
+	const appendState = (customType: string, data: TeamState | TeamStateDelta): void => {
+		try { pi.appendEntry(customType, data); persistNeedsRetry = false; }
+		catch (error) { persistNeedsRetry = true; throw error; }
+	};
 	let agentToolUnavailable = false;
 	let lastChildGcAt = 0;
 	let lastWorktreeGcAt = 0;
@@ -3024,15 +3095,15 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const delta = computeStateDelta(lastPersistedState, snap);
 			const deltaJson = JSON.stringify(delta);
 			if (deltaJson.length < json.length * 0.5) {
+				appendState(STATE_DELTA_TYPE, delta);
 				lastPersistedJson = json;
 				lastPersistedState = snap;
-				pi.appendEntry(STATE_DELTA_TYPE, delta);
 				return;
 			}
 		}
+		appendState(STATE_TYPE, snap);
 		lastPersistedJson = json;
 		lastPersistedState = snap;
-		pi.appendEntry(STATE_TYPE, snap);
 	};
 
 	function setStatusText(ctx: ExtensionContext): void {
@@ -3269,12 +3340,19 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	function loadLeases(ctx: ExtensionContext): void {
 		leases.clear();
 		for (const entry of ctx.sessionManager.getEntries() as Array<{ type?: string; customType?: string; data?: WorkTask }>) {
-			if (entry.type === "custom" && entry.customType === LEASE_TYPE && entry.data?.runId && entry.data.id) leases.set(entry.data.runId, structuredClone(entry.data));
+			if (entry.type === "custom" && entry.customType === LEASE_TYPE && entry.data?.runId && entry.data.id) leases.set(entry.data.runId, projectChildLease(entry.data));
 		}
 	}
 	function writeLease(task: WorkTask): void {
-		if (!task.runId || JSON.stringify(leases.get(task.runId)) === JSON.stringify(task)) return;
-		const snapshot = structuredClone(task); leases.set(task.runId, snapshot); pi.appendEntry(LEASE_TYPE, snapshot);
+		if (!task.runId) return;
+		const prior = leases.get(task.runId) as ReturnType<typeof projectChildLease> | undefined;
+		const snapshot = projectChildLease(task, {
+			parentSessionId: prior?.parentSessionId ?? (parentSessionId || ctxStore.current?.sessionManager.getSessionId()),
+			parentSessionFile: prior?.parentSessionFile ?? ctxStore.current?.sessionManager.getSessionFile?.(),
+		});
+		if (JSON.stringify(prior) === JSON.stringify(snapshot)) return;
+		pi.appendEntry(LEASE_TYPE, snapshot);
+		leases.set(task.runId, snapshot);
 	}
 	function sessionRuns(): RunRecord[] {
 		const entries = ctxStore.current?.sessionManager.getEntries() ?? [];
@@ -3580,7 +3658,11 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const result = recoverChildReport(details.sessionId, { parentSessionId, nativeStatus: "interrupted", assumeStale: true, reportNotBefore: task.dispatchedAt });
 			if (result.status !== "native-completed" && result.status !== "recovered") continue;
 			syncLease(task.runId, details.sessionId, "reported");
-			if (observeTask(board(), task.runId, details.sessionId, "reported")) dirty = true;
+			// A replayed notification is not a new transition. Never demote reviewing or resurrect a
+			// blocked/requeued task from its prior child's historical completion hint.
+			const currentOwner = board().tasks.find(candidate => candidate.id === task.id && candidate.runId === task.runId);
+			if (currentOwner && ["running", "uncertain", "queued"].includes(currentOwner.status)
+				&& observeTask(board(), task.runId, details.sessionId, "reported")) dirty = true;
 		}
 
 		// Direct Completion Probing: probe running tasks directly without waiting for pi-web notification
@@ -3716,19 +3798,20 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					const fullReportText = resolvedReportText.trim();
 					// Batch 2 §2.1: a report beyond the inline clipping budget is never silently truncated —
 					// the tail lives in a durable artifact file and the reference stays in evidence.
-					let fullReportPath: string | undefined;
-					if (fullReportText) {
-						try {
-							fullReportPath = persistFullReportArtifact(task, fullReportText);
-						} catch (err) {
-							console.error(`[REPORT_PERSIST_FAILED] ${task.id}`, err instanceof Error ? err.message : String(err));
-							// rework-L1 fix: a failed durable persist must surface in evidence — otherwise the
-							// tail is silently truncated exactly in the failure case §2.1 exists to prevent.
-							const failLine = `[REPORT_PERSIST_FAILED] ${task.id}: full report (${fullReportText.length} chars) could not be stored to disk (${err instanceof Error ? err.message : String(err)}); inline copy clipped to ${REPORT_INLINE_CLIP} chars — tail LOST. Rerun the command or inspect the child session log.`;
-							if (!(task.evidence ?? []).some(e => typeof e === "string" && e.startsWith("[REPORT_PERSIST_FAILED]"))) {
-								task.evidence = [failLine, ...(task.evidence ?? [])].slice(0, 4);
-								dirty = true;
-							}
+					const receipt = ingestReportEvidence(task, fullReportText, {
+						cwd: (ctx as any)?.cwd || process.cwd(), observedCommands: probe.observedCommands,
+						observedFailures: probe.observedFailedCommands, observedExecutions: probe.observedExecutions,
+						cleanExit: probe.cleanExit, terminalExitProof: probe.terminalExitProof,
+					});
+					const fullReportPath = receipt.fullReportPath;
+					if (receipt.error) {
+						const err = receipt.error;
+						console.error(`[REPORT_PERSIST_FAILED] ${task.id}`, err instanceof Error ? err.message : String(err));
+						// A failed durable persist must remain visible; it is never cached as success.
+						const failLine = `[REPORT_PERSIST_FAILED] ${task.id}: full report (${fullReportText.length} chars) could not be stored to disk (${err instanceof Error ? err.message : String(err)}); inline copy clipped to ${REPORT_INLINE_CLIP} chars — tail LOST. Rerun the command or inspect the child session log.`;
+						if (!(task.evidence ?? []).some(e => typeof e === "string" && e.startsWith("[REPORT_PERSIST_FAILED]"))) {
+							task.evidence = [failLine, ...(task.evidence ?? [])].slice(0, 4);
+							dirty = true;
 						}
 					}
 					const clippedReport = fullReportText.slice(0, REPORT_INLINE_CLIP);
@@ -3739,30 +3822,20 @@ export default function teamExtension(pi: ExtensionAPI): void {
 							dirty = true;
 						}
 					}
-					// Batch 2 §2.1: first-class structured evidence extracted from the FULL report text,
-					// never the clipped copy, so the tail's verification commands survive inline clipping.
-					if (fullReportText) {
-						const refs = collectEvidenceRefs(fullReportText, task.worktreePath || (ctx as any)?.cwd || process.cwd());
-						const extracted = extractStructuredEvidence(fullReportText, refs, {
-							observedCommands: probe.observedCommands,
-							observedFailures: probe.observedFailedCommands,
-							observedExecutions: probe.observedExecutions,
-							fullReportPath,
-						});
-						if (extracted.commands.length || extracted.executions?.length || extracted.artifacts.length || extracted.fullReportPath) {
-							task.structuredEvidence = mergeStructuredEvidence(task.structuredEvidence, extracted);
-							if (probe.cleanExit === true && fullReportPath) recordArtifactPublication(board(), task, (ctx as any)?.cwd || process.cwd(), true);
-							if (fullReportPath && !(task.evidence ?? []).some(e => typeof e === "string" && e.includes(fullReportPath!))) {
-								// R1(rework-H1) fix: the durable artifact pointer must NEVER be dropped by the
-								// bounding slice. Stale artifact lines are removed first and the newest pointer
-								// is pinned right behind the inline copy (index ≤ 1) so slice(0, 4) always keeps it.
-								const artifactLine = `Full report stored at artifact: ${fullReportPath} (${fullReportText.length} chars; inline copy clipped to ${REPORT_INLINE_CLIP})`;
-								const withoutStale = (task.evidence ?? []).filter(e => typeof e !== "string" || !e.startsWith("Full report stored at artifact: "));
-								withoutStale.splice(Math.min(1, withoutStale.length), 0, artifactLine);
-								task.evidence = withoutStale.slice(0, 4);
-							}
-							dirty = true;
-						}
+					// Extraction is idempotent, but live publication/fingerprint checks MUST still run.
+					if (receipt.changed) dirty = true;
+					if (probe.cleanExit === true && fullReportPath) {
+						const beforePublication = JSON.stringify([task._artifactPublication, task._finishedDelivery, task._worktreeCommitProof]);
+						recordArtifactPublication(board(), task, (ctx as any)?.cwd || process.cwd(), true);
+						if (beforePublication !== JSON.stringify([task._artifactPublication, task._finishedDelivery, task._worktreeCommitProof])) dirty = true;
+					}
+					if (fullReportPath && !(task.evidence ?? []).some(e => typeof e === "string" && e.includes(fullReportPath))) {
+						// Pin the durable pointer behind the bounded inline text, never drop it by slicing.
+						const artifactLine = `Full report stored at artifact: ${fullReportPath} (${fullReportText.length} chars; inline copy clipped to ${REPORT_INLINE_CLIP})`;
+						const withoutStale = (task.evidence ?? []).filter(e => typeof e !== "string" || !e.startsWith("Full report stored at artifact: "));
+						withoutStale.splice(Math.min(1, withoutStale.length), 0, artifactLine);
+						task.evidence = withoutStale.slice(0, 4);
+						dirty = true;
 					}
 					// v1.3.1 Stage 2: compute the per-criterion machine audit at ingestion time for EVERY
 					// non-review worker delivery, before any acceptance decision. The audit is the machine
@@ -3831,7 +3904,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			}
 		}
 		if (reconcileDeliveryGraph((ctx as any)?.cwd || process.cwd())) dirty = true;
-		if (dirty) persist();
+		if (dirty || persistNeedsRetry) persist();
 	}
 
 	/** Count child sessions, not just outstanding Agent launch tool calls. */
@@ -4030,7 +4103,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			return {
 				content: [{ type: "text" as const, text: `Subagent error: ${outcome.error}` }],
 				isError: true,
-				details: { sessionId: outcome.sessionId, status: "launchUncertain" in outcome && outcome.launchUncertain === true ? "uncertain" : outcome.status, error: outcome.error, executionTransport: hosted ? "hosted" : "native", launchUncertain: "launchUncertain" in outcome && outcome.launchUncertain === true },
+				details: { sessionId: outcome.sessionId, status: "launchUncertain" in outcome && outcome.launchUncertain === true ? "uncertain" : outcome.status, error: outcome.error, executionTransport: hosted ? "hosted" : "native", launchUncertain: "launchUncertain" in outcome && outcome.launchUncertain === true, launchAccepted: outcome.launchAccepted },
 			};
 		}
 
@@ -4086,12 +4159,17 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			// Keep the native execute path's run_id aligned with the run record we just created; otherwise a
 			// defaulted record id and the actual child run diverge and accounting cannot match.
 			args.run_id = runIdArg;
-			state.calls[role] += 1;
-			state.tasks += 1;
-			const record: RunRecord = { taskId: runIdArg, role, description: typeof args.description === "string" ? args.description : "", status: "running", at: new Date().toISOString() };
-			runs.push(record);
-			pi.appendEntry(RUN_TYPE, record);
-			persist();
+			try {
+				state.calls[role] += 1;
+				state.tasks += 1;
+				const record: RunRecord = { taskId: runIdArg, role, description: typeof args.description === "string" ? args.description : "", status: "running", at: new Date().toISOString() };
+				runs.push(record);
+				pi.appendEntry(RUN_TYPE, record);
+				persist();
+			} catch (error) {
+				// Accounting failed before executeNativeAgent was invoked: this adapter can prove no launch.
+				return { isError: true, error: error instanceof Error ? error.message : String(error), details: { launchAccepted: false } };
+			}
 			return executeNativeAgent(args, ctx, opts?.signal);
 		};
 	}
@@ -4459,19 +4537,20 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				try {
 					// Extraction always reads the complete report and authentic harness observations, never
 					// the compact notification. No old/quota-requeued attempt donates acceptance evidence.
-					const refs = collectEvidenceRefs(report, noticeTask.worktreePath || ctxStore.current?.cwd || process.cwd());
-					const extracted = extractStructuredEvidence(report, refs, {
-						observedCommands: info.observedCommands, observedFailures: info.observedFailedCommands,
-						observedExecutions: info.observedExecutions, fullReportPath,
+					const receipt = ingestReportEvidence(noticeTask, report, {
+						cwd: ctxStore.current?.cwd || process.cwd(), observedCommands: info.observedCommands,
+						observedFailures: info.observedFailedCommands, observedExecutions: info.observedExecutions,
+						cleanExit: info.success, terminalExitProof: true,
 					});
-					noticeTask.structuredEvidence = mergeStructuredEvidence(noticeTask.structuredEvidence, extracted);
+					if (receipt.error) throw receipt.error;
+					fullReportPath = receipt.fullReportPath ?? fullReportPath;
 					if (fullReportPath) {
 						const pointer = `Full report stored at artifact: ${fullReportPath} (${report.length} chars; inline copy clipped to ${REPORT_INLINE_CLIP})`;
 						noticeTask.evidence = [...(noticeTask.evidence ?? []).filter(line => !line.startsWith("Full report stored at artifact: ")), pointer];
 					}
 					if (!isReviewTask(noticeTask)) {
 						auditLines = acceptanceAuditLines(computeAcceptanceAudit(noticeTask.acceptance, {
-							executions: extracted.executions ?? [], cwd: ctxStore.current?.cwd || process.cwd(),
+							executions: noticeTask.structuredEvidence?.executions ?? [], cwd: ctxStore.current?.cwd || process.cwd(),
 							dispatchedAt: noticeTask.dispatchedAt, worktreePath: noticeTask.worktreePath,
 						}));
 					}
@@ -4581,6 +4660,50 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				const status = String(result?.details?.status ?? result?.status ?? "");
 				return { sessionId: typeof raw === "string" && raw ? raw : undefined, live: ["running", "queued"].includes(status) };
 			};
+			const errorTextOf = (result: any): string => String(result?.content?.[0]?.text ?? result?.result?.content?.[0]?.text ?? result?.error ?? JSON.stringify(result));
+			const provenNoChild = (result: any): boolean => !childSessionOf(result).live
+				&& result?.details?.launchUncertain !== true
+				&& (result?.details?.launchAccepted === false || result?.launchAccepted === false);
+			const modelOnlyFailure = (text: string, result: any): boolean => !childSessionOf(result).sessionId
+				&& result?.details?.launchUncertain !== true && result?.details?.launchAccepted !== true
+				&& (result?.details?.mode === "model-only"
+					|| /^(?:Tool\s+Agent\s+not\s+found\b|(?:Tool\s+)?Agent(?:\s+tool)?(?:\s+is)?(?:\s+an?)?\s+model-only\b|model-only\b)/i.test(text));
+			const settleNoChildReservation = (task: WorkTask, text: string): boolean => {
+				try {
+					// Settle the RESERVED run before restoring the older identity. Otherwise its durable
+					// running lease becomes an orphan scope lock after rollback/reload.
+					writeLease({ ...task, status: "failed", reason: `No child launched: ${text.slice(0, 300)}` });
+					return true;
+				} catch (error) {
+					task.status = "uncertain";
+					task.reason = `Could not durably settle the no-child reservation: ${error instanceof Error ? error.message : String(error)}. Reconcile before retry.`;
+					// A second write can safely record uncertainty, never release the scope or restore identity.
+					try { writeLease(task); } catch { /* retain the prior running lease if storage is still failing */ }
+					mutated = true;
+					errors.push(`${task.id}: ${task.reason}`);
+					return false;
+				}
+			};
+			const retainAmbiguousReservation = (task: WorkTask, text: string, result?: any): void => {
+				task.status = "uncertain";
+				const child = childSessionOf(result);
+				if (child.sessionId) task.sessionId = child.sessionId;
+				task.reason = `Launch was invoked but non-acceptance is unproven: ${text.slice(0, 300)}. No automatic retry; reconcile the reserved run first.`;
+				try { writeLease(task); } catch (error) { errors.push(`${task.id}: uncertain lease append failed: ${String(error)}`); }
+				mutated = true;
+				errors.push(`${task.id}: ${task.reason}`);
+			};
+			const rollbackUnavailableAgent = (task: WorkTask, prev: { status: WorkTask["status"]; runId?: string; sessionId?: string; dispatchedAt?: string; revision: number }, text: string): void => {
+				if (settleNoChildReservation(task, text)) {
+					task.status = prev.status;
+					restoreAttemptIdentity(task, prev);
+					board().revision++; // Revision is monotonic even if another completion happened during await.
+					mutated = true;
+				}
+				agentToolUnavailable = true;
+				stopSchedulerDaemon();
+				errors.push(`${task.id}: ${text}`);
+			};
 			// A genuine launch failure restores the pre-reservation identity instead of deleting it. When a
 			// prior child exists, the ready task gets a manual hold so a later daemon retry cannot silently
 			// launch a fresh child in place of the resumable one.
@@ -4590,9 +4713,11 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				errText: any,
 				label: string,
 			) => {
+				if (!settleNoChildReservation(task, String(errText))) return;
 				const attempts = ((task as any).dispatchAttempts || 0) + 1;
 				(task as any).dispatchAttempts = attempts;
 				restoreAttemptIdentity(task, prev);
+				board().revision++;
 				if (attempts >= 3) {
 					task.status = "failed";
 					task.evidence = [...(task.evidence ?? []), `${label} after 3 attempts: ${errText}`];
@@ -4635,8 +4760,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				}
 
 				programmaticDispatches.set(task.id, { runId, role, at: Date.now() });
+				let launchInvoked = false;
 
 				try {
+					// The direct auto-pump may bypass the Agent tool_call hook. Its reservation must be
+					// durably indexed before any async child launch; append failure must abort launch.
+					writeLease(task);
+					persist();
 					let reviewBlock = "";
 					if (task.id.startsWith("W-rev-") || Boolean(task.parentTaskId)) {
 						const workerId = task.parentTaskId || task.id.replace(/^W-rev-/, "W-");
@@ -4666,6 +4796,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						: "";
 					const prompt = `TEAM_TASK: ${task.id}\nGoal: ${safeTitle}\nRole: ${role}\nRead Paths: ${task.readPaths.join(", ") || "none"}\nWrite Paths: ${task.writePaths.join(", ") || "none"}\nAcceptance Criteria:\n${task.acceptance.map((a: string) => `- ${sanitizePromptDirectiveText(a)}`).join("\n")}${deliverablesBlock}${briefBlock}${steerBlock}${reviewBlock}\n\n${buildTaskContract(task.id, task, (ctx as any)?.cwd || process.cwd())}`;
 					
+					launchInvoked = true;
 					const rawCallRes = await executeFn("Agent", {
 						subagent_type: role,
 						prompt,
@@ -4700,19 +4831,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						launched.push(task.id);
 						mutated = true;
 					} else {
-						const errText = callRes?.result?.content?.[0]?.text ?? callRes?.error ?? JSON.stringify(callRes);
-						if (/Tool\s+Agent\s+not\s+found|model-only/i.test(String(errText))) {
-							// Host blocks programmatic Agent execution (model-only). Roll back cleanly without
-							// marking tasks failed or writing redundant snapshots, and circuit-break the daemon.
-							task.status = prevAttempt.status;
-							restoreAttemptIdentity(task, prevAttempt);
-							board().revision = prevAttempt.revision;
-							agentToolUnavailable = true;
-							stopSchedulerDaemon();
-							errors.push(`${task.id}: ${errText}`);
+						const errText = errorTextOf(callRes);
+						if (modelOnlyFailure(errText, callRes)) {
+							rollbackUnavailableAgent(task, prevAttempt, errText);
 							break;
 						}
-						rollbackLaunchReservation(task, prevAttempt, errText, "Launch failed");
+						if (provenNoChild(callRes)) rollbackLaunchReservation(task, prevAttempt, errText, "Launch failed");
+						else retainAmbiguousReservation(task, errText, callRes);
 					}
 				} catch (err) {
 					const errMsg = err instanceof Error ? err.message : String(err);
@@ -4727,16 +4852,13 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						launched.push(task.id);
 						mutated = true;
 						errors.push(`${task.id}: accepted with host exception: ${errMsg}`);
-					} else if (/Tool\s+Agent\s+not\s+found|model-only/i.test(errMsg)) {
-						task.status = prevAttempt.status;
-						restoreAttemptIdentity(task, prevAttempt);
-						board().revision = prevAttempt.revision;
-						agentToolUnavailable = true;
-						stopSchedulerDaemon();
-						errors.push(`${task.id}: ${errMsg}`);
+					} else if (modelOnlyFailure(errMsg, err)) {
+						rollbackUnavailableAgent(task, prevAttempt, errMsg);
 						break;
-					} else {
+					} else if (!launchInvoked || provenNoChild(err)) {
 						rollbackLaunchReservation(task, prevAttempt, errMsg, "Launch failed");
+					} else {
+						retainAmbiguousReservation(task, errMsg, err);
 					}
 				} finally {
 					// Only the reservation owner may clear it, so a newer launch cannot lose its marker.
@@ -4869,7 +4991,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const extraProtectedPaths: string[] = [];
 		for (const l of leases.values()) {
 			if (liveWork(l.status) && !isLeaseSettledOnBoard(l)) {
-				const wp = tasks.find(t => t.id === l.taskId)?.worktreePath;
+				const wp = l.worktreePath ?? tasks.find(t => t.id === (l.id ?? (l as any).taskId))?.worktreePath;
 				if (wp) extraProtectedPaths.push(wp);
 			}
 		}

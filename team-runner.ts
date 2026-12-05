@@ -614,6 +614,8 @@ export async function launchNativeSubagent(
 	reportText?: string;
 	isError: boolean;
 	error?: string;
+	/** false only when this runner proves it never invoked a child process. */
+	launchAccepted?: boolean;
 	status: "running" | "completed" | "failed" | "aborted";
 }> {
 	const role = String(params.subagent_type || "bridges").toLowerCase();
@@ -630,12 +632,12 @@ export async function launchNativeSubagent(
 	const runId = typeof params.run_id === "string" && params.run_id ? params.run_id : undefined;
 
 	if (process.env.PI_TEAMS_DISABLE_NATIVE_SPAWN === "1") {
-		return { sessionId: params.resume || "", isError: true, status: "failed", error: "Native subagent spawning is disabled (PI_TEAMS_DISABLE_NATIVE_SPAWN=1)." };
+		return { sessionId: params.resume || "", isError: true, status: "failed", launchAccepted: false, error: "Native subagent spawning is disabled (PI_TEAMS_DISABLE_NATIVE_SPAWN=1)." };
 	}
 
 	const declaredProfile = readAgentProfile(role, agentDir);
 	if (params.scope?.speculativeFileOnly && (!declaredProfile || !options.teamExtensionPath)) {
-		return { sessionId: params.resume || "", isError: true, status: "failed", error: "artifact_ready launch requires a role profile and the parent-loaded scope-guard extension." };
+		return { sessionId: params.resume || "", isError: true, status: "failed", launchAccepted: false, error: "artifact_ready launch requires a role profile and the parent-loaded scope-guard extension." };
 	}
 	const profile = params.scope?.speculativeFileOnly && declaredProfile ? { ...declaredProfile, loadMcp: false, loadSkills: false, loadExtensions: false, loadContextFiles: false } : declaredProfile;
 	const effectiveModel = sanitizeModelOverride(params.model) || sanitizeModelOverride(options.getModelOverride?.(role)) || sanitizeModelOverride(profile?.model);
@@ -716,7 +718,7 @@ export async function launchNativeSubagent(
 			completedAt: new Date().toISOString(),
 			...(runId ? { runId } : {}),
 		});
-		return { sessionId: childSessionId, isError: true, error, status: "failed" as const };
+		return { sessionId: childSessionId, isError: true, error, status: "failed" as const, launchAccepted: false };
 	};
 
 	let proc: ChildProcess;
