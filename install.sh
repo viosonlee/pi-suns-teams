@@ -20,6 +20,7 @@ RAW_BASE="${PI_TEAMS_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${BRANC
 EXTENSION_FILE="extensions/team.ts"
 CORE_FILES=(
   "team-ledger.ts"
+  "team-persistence.ts"
   "team-recovery.ts"
   "team-gc.ts"
   "team-worktree.ts"

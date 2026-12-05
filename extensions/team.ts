@@ -31,6 +31,12 @@ import {
 	type WorkTask, type WorkLedger, type TaskDep, configureLedgerRuntime, dependencyId, dependencyIds, dependencyBlockers, hasArtifactReadyDependencies, readStaticTaskContract, refreshPhaseGates, gateReviewFingerprint, recordArtifactPublication, captureWorktreeCommitProof, reconcileSpeculativeInputs, reconcilePendingSettlements,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
+import {
+	TeamSidecarStore, TeamPersistenceError, STATE_REF_TYPE, LEASE_REF_TYPE, RUN_REF_TYPE,
+	isPersistenceEntry, persistenceAnchor, persistenceKey, persistenceType, syncPersistenceJournal, normalizePersistenceContext,
+	readPersistenceSessionHeader, streamPersistenceEntries, clonePersistenceJson,
+	type PersistenceContext, type PersistenceEntry, type PersistenceKind,
+} from "../team-persistence.ts";
 import { conflictPathBetweenScopes, scopeAllowsWrite, writeConflicts, scopeBase, isDirScope } from "../team-scope.ts";
 import { collectEvidenceRefs, mergeAudits, verifyEvidenceRefs, type EvidenceRef } from "../team-review-evidence.ts";
 import {
@@ -1175,8 +1181,37 @@ export interface ReconcileQuotaOptions {
 	externalConfigChanged?: boolean;
 }
 
+export interface TeamCheckpoint {
+	v: 2; state: TeamState; runs: RunRecord[];
+	replay: { roleModelAt: Partial<Record<Role, number>>; roleThinkingAt: Partial<Record<Role, number>>; lastUnavailableEntryAt: Partial<Record<Role, number>> };
+}
 export interface StateReplayOptions {
 	configMtimeMs?: number;
+	/** Engine-owned resolver; v2 entries without it are an error, never an empty legacy board. */
+	resolvePersistence?: (entry: PersistenceEntry) => unknown;
+}
+function normalizedSavedState(raw: unknown, cfg: TeamConfig): TeamState {
+	const saved = clonePersistenceJson(raw) as Partial<TeamState>, base = initialState(cfg);
+	return { ...base, ...saved, calls: { ...base.calls, ...(saved.calls ?? {}) }, failures: { ...base.failures, ...(saved.failures ?? {}) },
+		cpCallsSinceAudit: saved.cpCallsSinceAudit ?? 0, continuationsSinceAudit: saved.continuationsSinceAudit ?? 0,
+		roleModel: { ...(saved.roleModel ?? {}) }, roleThinking: { ...(saved.roleThinking ?? {}) }, unavailable: { ...(saved.unavailable ?? {}) },
+		unavailableModel: { ...(saved.unavailableModel ?? {}) }, unavailableAt: { ...(saved.unavailableAt ?? {}) },
+		autoFallbackBase: { ...(saved.autoFallbackBase ?? {}) }, fallbackTried: { ...(saved.fallbackTried ?? {}) }, budgetOverrideUSD: 0, limitsOff: true,
+		modeModelApplied: saved.modeModelApplied === true || (saved.modeModelApplied === undefined && typeof saved.prevModel === "string" && saved.prevModel.length > 0) };
+}
+function checkedCheckpoint(value: unknown): TeamCheckpoint {
+	const raw = value as TeamCheckpoint;
+	const object = (item: unknown): item is Record<string, unknown> => !!item && typeof item === "object" && !Array.isArray(item);
+	if (!object(raw) || raw.v !== 2 || !object(raw.state) || typeof raw.state.enabled !== "boolean" || !["standard", "economy", "strict"].includes(raw.state.mode)
+		|| !object(raw.state.calls) || !object(raw.state.failures) || !Array.isArray(raw.runs) || !object(raw.replay)
+		|| (raw.state.ledger !== undefined && (!object(raw.state.ledger) || !Array.isArray(raw.state.ledger.tasks) || !Array.isArray(raw.state.ledger.requests)))) {
+		throw new TeamPersistenceError("TEAM_PERSISTENCE_CHECKPOINT", "invalid full checkpoint; refusing a fresh ledger");
+	}
+	for (const clocks of [raw.replay.roleModelAt, raw.replay.roleThinkingAt, raw.replay.lastUnavailableEntryAt]) {
+		if (!object(clocks) || Object.values(clocks).some(time => typeof time !== "number" || !Number.isFinite(time) || time < 0)) throw new TeamPersistenceError("TEAM_PERSISTENCE_CLOCKS", "invalid replay provenance");
+	}
+	if (raw.runs.some(run => !object(run) || typeof run.taskId !== "string" || typeof run.role !== "string" || typeof run.at !== "string" || !["running", "ok", "error", "interrupted", "reported"].includes(run.status))) throw new TeamPersistenceError("TEAM_PERSISTENCE_RUN", "invalid checkpoint run history");
+	return raw;
 }
 
 export interface StateReplayPreReconcile {
@@ -1269,6 +1304,7 @@ export function stateFromEntries(
 	runs: RunRecord[];
 	roleModelAt: Partial<Record<Role, number>>;
 	roleThinkingAt: Partial<Record<Role, number>>;
+	lastUnavailableEntryAt: Partial<Record<Role, number>>;
 	reconciled: boolean;
 	preReconcile?: StateReplayPreReconcile;
 } {
@@ -1277,6 +1313,21 @@ export function stateFromEntries(
 	const lastUnavailableEntryAt: Partial<Record<Role, number>> = {};
 	const roleModelAt: Partial<Record<Role, number>> = {};
 	const roleThinkingAt: Partial<Record<Role, number>> = {};
+	const source = Array.isArray(entries) ? entries : [];
+	let replayStart = 0;
+	// Each v2 checkpoint is complete and self-contained. Do not hydrate every historical full state.
+	for (let i = source.length - 1; i >= 0; i--) {
+		const entry = source[i] as PersistenceEntry;
+		if (entry?.type !== "custom" || entry.customType !== STATE_REF_TYPE) continue;
+		if (!options.resolvePersistence) throw new TeamPersistenceError("TEAM_PERSISTENCE_RESOLVER", "v2 checkpoint requires its owned sidecar");
+		const snapshot = checkedCheckpoint(options.resolvePersistence(entry));
+		state = normalizedSavedState(snapshot.state, cfg);
+		for (const run of snapshot.runs) runs.push(run);
+		Object.assign(roleModelAt, snapshot.replay.roleModelAt); Object.assign(roleThinkingAt, snapshot.replay.roleThinkingAt);
+		Object.assign(lastUnavailableEntryAt, snapshot.replay.lastUnavailableEntryAt);
+		replayStart = i + 1;
+		break;
+	}
 	const trackRoleConfigChanges = (prevModel: Partial<Record<Role, string>>, prevThinking: Partial<Record<Role, string>> | undefined, entryMs: number) => {
 		const stamp = Number.isFinite(entryMs) ? entryMs : 0;
 		for (const role of ROLES) {
@@ -1289,34 +1340,14 @@ export function stateFromEntries(
 			else if (nextT !== prevThinking?.[role]) roleThinkingAt[role] = stamp;
 		}
 	};
-	for (const entry of Array.isArray(entries) ? entries : []) {
-		const e = entry as { type?: string; customType?: string; timestamp?: string; data?: unknown };
+	for (const entry of source.slice(replayStart)) {
+		const e = entry as PersistenceEntry;
 		if (e?.type !== "custom") continue;
 		const entryMs = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
 		if (e.customType === "team-state" && e.data && typeof e.data === "object") {
 			const prevModel = state.roleModel;
 			const prevThinking = state.roleThinking;
-			const saved = structuredClone(e.data) as Partial<TeamState>;
-			state = {
-				...initialState(cfg),
-				...saved,
-				calls: { ...initialState(cfg).calls, ...(saved.calls ?? {}) },
-				failures: { ...initialState(cfg).failures, ...(saved.failures ?? {}) },
-				cpCallsSinceAudit: saved.cpCallsSinceAudit ?? 0,
-				continuationsSinceAudit: saved.continuationsSinceAudit ?? 0,
-				roleModel: { ...(saved.roleModel ?? {}) },
-				roleThinking: { ...(saved.roleThinking ?? {}) },
-				unavailable: { ...(saved.unavailable ?? {}) },
-				unavailableModel: { ...(saved.unavailableModel ?? {}) },
-				unavailableAt: { ...(saved.unavailableAt ?? {}) },
-				autoFallbackBase: { ...(saved.autoFallbackBase ?? {}) },
-				fallbackTried: { ...(saved.fallbackTried ?? {}) },
-				budgetOverrideUSD: 0,
-				limitsOff: true,
-				// 旧会话没有 modeModelApplied 字段：有 prevModel 说明旧逻辑曾实际切换过，仅在 mainModelPolicy=mode 时才恢复。
-				modeModelApplied: saved.modeModelApplied === true
-					|| (saved.modeModelApplied === undefined && typeof saved.prevModel === "string" && saved.prevModel.length > 0),
-			};
+			state = normalizedSavedState(e.data, cfg);
 			trackRoleConfigChanges(prevModel, prevThinking, entryMs);
 			for (const role of ROLES) {
 				if (state.unavailable?.[role] && Number.isFinite(entryMs)) lastUnavailableEntryAt[role] = entryMs;
@@ -1340,8 +1371,12 @@ export function stateFromEntries(
 				}
 			}
 		}
-		if (e.customType === "team-run" && e.data && typeof e.data === "object") {
-			runs.push(e.data as RunRecord);
+		if (e.customType === "team-run" && e.data && typeof e.data === "object") runs.push(e.data as RunRecord);
+		if (e.customType === RUN_REF_TYPE) {
+			if (!options.resolvePersistence) throw new TeamPersistenceError("TEAM_PERSISTENCE_RESOLVER", "v2 run requires its owned sidecar");
+			const run = options.resolvePersistence(e) as RunRecord;
+			if (!run || typeof run.taskId !== "string" || typeof run.role !== "string" || !["running", "ok", "error", "interrupted", "reported"].includes(run.status)) throw new TeamPersistenceError("TEAM_PERSISTENCE_RUN", "invalid run record");
+			runs.push(run);
 		}
 	}
 	const preReconcile: StateReplayPreReconcile = structuredClone({
@@ -1359,7 +1394,7 @@ export function stateFromEntries(
 		roleThinkingAt,
 	});
 	// Older running receipts must not vanish merely because 50 newer calls were logged.
-	return { state, runs, roleModelAt, roleThinkingAt, reconciled, ...(reconciled ? { preReconcile } : {}) };
+	return { state, runs, roleModelAt, roleThinkingAt, lastUnavailableEntryAt, reconciled, ...(reconciled ? { preReconcile } : {}) };
 }
 
 /** `/team goal` 的保留子命令：参数不匹配时绝不能退化为 start 合并/新建目标。 */
@@ -2652,71 +2687,113 @@ export function sanitizePromptDirectiveText(text: string): string {
 }
 
 type ChildTaskScope = { id: string; writePaths: string[]; isReadOnly: boolean; speculativeFileOnly?: boolean };
-const parentLeaseScopeCache = new Map<string, { mtimeMs: number; size: number; leases: Map<string, any> }>();
+type ScopeBirth = ChildTaskScope & { runId?: string; persistenceVersion?: number; persistenceDirectory?: string };
+type IndexedScopeLease = { taskId: string; runId?: string; legacy?: WorkTask; reference?: PersistenceEntry };
+const parentLeaseScopeCache = new Map<string, { stamp: string; header?: Record<string, unknown>; records: Map<string, IndexedScopeLease>; latest: Map<string, string>; hasV2: boolean }>();
+const knownV2ScopeParents = new Set<string>();
+const parentScopeStores = new Map<string, TeamSidecarStore>();
 
-export function detectSubagentTaskAssignment(entries: any[], parentSessionFileHint?: string): ChildTaskScope | null {
+export function detectSubagentTaskAssignment(entries: any[], parentSessionFileHint?: string, options: { childSessionId?: string } = {}): ChildTaskScope | null {
 	if (!Array.isArray(entries)) return null;
-	let isCpProfile = false, discoveredParentFile = parentSessionFileHint;
-	let structured: ChildTaskScope | null = null;
+	let isCpProfile = false, discoveredParentFile = parentSessionFileHint, structured: ScopeBirth | undefined, firstBirth: ScopeBirth | undefined;
+	const childId = options.childSessionId ?? entries.find(entry => entry?.type === "session")?.id;
+	const textOf = (entry: any): string => entry?.type === "message" && entry.message?.role === "user"
+		? typeof entry.message.content === "string" ? entry.message.content : (entry.message.content ?? []).map((part: any) => part.text ?? "").join("\n")
+		: (entry?.type === "custom_message" || entry?.role === "user") && typeof entry.content === "string" ? entry.content : "";
+	const hostScope = (text: string): ScopeBirth | undefined => {
+		const match = /^PI_TEAMS_HOST_ROLE:[ \t]*([a-z]+)[ \t]*\r?\nPI_TEAMS_HOST_SCOPE:[ \t]*(\{[^\r\n]*\})[ \t]*(?:\r?\n|$)/.exec(text);
+		if (!match) return undefined;
+		try { const scope = JSON.parse(match[2]); if (typeof scope.id !== "string" || !Array.isArray(scope.writePaths)) return undefined;
+			if (match[1] === "cp") isCpProfile = true; return scope;
+		} catch { return undefined; }
+	};
 	for (const entry of entries) {
 		if (entry?.type === "session" && typeof entry.parentSession === "string") discoveredParentFile ??= entry.parentSession;
 		if (typeof entry.data?.parentSessionPath === "string" && ["pi-web.subsession.spawned", "pi-web:subagent"].includes(entry.customType)) discoveredParentFile ??= entry.data.parentSessionPath;
-		if (entry?.type !== "custom" || entry.customType !== "pi-web:subagent") continue;
-		if (entry.data?.profile === "cp") isCpProfile = true;
-		const scope = entry.data?.scope;
-		if (scope && Array.isArray(scope.writePaths)) {
-			const wp = scope.writePaths.filter((p: unknown): p is string => typeof p === "string");
-			structured = { id: typeof scope.id === "string" ? scope.id : "task", writePaths: isCpProfile ? [] : wp,
-				isReadOnly: isCpProfile || scope.isReadOnly === true || !wp.length, ...(scope.speculativeFileOnly === true ? { speculativeFileOnly: true } : {}) };
+		if (entry?.type === "custom" && entry.customType === "pi-web:subagent") {
+			if (entry.data?.profile === "cp") isCpProfile = true;
+			if (typeof entry.data?.scope?.id === "string" && Array.isArray(entry.data.scope.writePaths)) { structured = entry.data.scope; firstBirth ??= structured; }
 		}
+		firstBirth ??= hostScope(textOf(entry));
 	}
-	const fromParent = (id: string): ChildTaskScope | null => {
-		if (!discoveredParentFile) return null;
-		try {
-			const stat = statSync(discoveredParentFile);
-			let cached = parentLeaseScopeCache.get(discoveredParentFile);
-			if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
-				const leases = new Map<string, any>(), lines = readFileSync(discoveredParentFile, "utf8").split("\n");
-				for (let i = 0; i < lines.length; i++) {
-					if (!lines[i].includes('"team-child-lease"')) continue;
-					try { const entry = JSON.parse(lines[i]); if (entry?.type === "custom" && entry.customType === "team-child-lease" && entry.data?.id) leases.set(entry.data.id, entry.data); }
-					catch { if (i < lines.length - 2) return null; }
-				}
-				cached = { mtimeMs: stat.mtimeMs, size: stat.size, leases };
-				if (parentLeaseScopeCache.size > 16) parentLeaseScopeCache.clear();
-				parentLeaseScopeCache.set(discoveredParentFile, cached);
-			}
-			const lease = cached.leases.get(id); if (!lease || !Array.isArray(lease.writePaths)) return null;
-			const cp = isCpProfile || String(lease.role).toLowerCase() === "cp", wp = cp ? [] : lease.writePaths.filter((p: unknown): p is string => typeof p === "string");
-			return { id, writePaths: wp, isReadOnly: cp || lease.declaredReadOnly === true || !wp.length || !["running", "uncertain"].includes(lease.status),
-				...(Array.isArray(lease.dependsOn) && lease.dependsOn.some((dep: any) => dep?.mode === "artifact_ready") ? { speculativeFileOnly: true } : {}) };
-		} catch { return null; }
+	const readonly = (id: string, speculative = false): ChildTaskScope => ({ id, writePaths: [], isReadOnly: true, ...(speculative ? { speculativeFileOnly: true } : {}) });
+	// Early legacy scope-only records did not contain run/status. Never invent an attempt identity:
+	// this bounded view is permission input only, and is NEVER inserted into the authoritative lease map.
+	const legacyScopeView = (task: WorkTask): WorkTask => {
+		const view: Record<string, unknown> = {};
+		for (const key of ["id", "role", "status", "runId", "sessionId", "writePaths", "dependsOn", "declaredReadOnly"] as const) if (task[key] !== undefined) view[key] = structuredClone(task[key]);
+		return view as unknown as WorkTask;
 	};
-	if (structured) return fromParent(structured.id) ?? structured;
+	const fromParent = (scope: ScopeBirth): { value: ChildTaskScope | null; strict: boolean } => {
+		let strict = scope.persistenceVersion !== undefined || scope.persistenceDirectory !== undefined || scope.runId !== undefined || firstBirth?.persistenceVersion !== undefined || (discoveredParentFile !== undefined && knownV2ScopeParents.has(discoveredParentFile));
+		if (!discoveredParentFile) return { value: null, strict };
+		const directory = scope.persistenceDirectory ?? firstBirth?.persistenceDirectory ?? agentDir();
+		const key = JSON.stringify([directory, discoveredParentFile]);
+		try {
+			const stat = lstatSync(discoveredParentFile), stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+			let cached = parentLeaseScopeCache.get(key);
+			strict ||= cached?.hasV2 ?? false;
+			const storeForParent = (): TeamSidecarStore => {
+				let store = parentScopeStores.get(directory);
+				if (!store) { store = new TeamSidecarStore(directory); if (parentScopeStores.size >= 16) parentScopeStores.delete(parentScopeStores.keys().next().value!); parentScopeStores.set(directory, store); }
+				return store;
+			};
+			if (!cached || cached.stamp !== stamp) {
+				let header: Record<string, unknown> | undefined;
+				const records = new Map<string, IndexedScopeLease>(), latest = new Map<string, string>();
+				let hasV2 = false;
+				streamPersistenceEntries(discoveredParentFile, new Set(["team-child-lease", LEASE_REF_TYPE, STATE_REF_TYPE, RUN_REF_TYPE]), entry => {
+					if (isPersistenceEntry(entry)) { strict = true; hasV2 = true; knownV2ScopeParents.add(discoveredParentFile!); }
+					if (entry.customType === STATE_REF_TYPE || entry.customType === RUN_REF_TYPE) return;
+					if (entry.customType === LEASE_REF_TYPE) header ??= readPersistenceSessionHeader(discoveredParentFile!);
+					const task = entry.customType === LEASE_REF_TYPE ? storeForParent().read(entry, { sessionId: String(header!.id), sessionFile: discoveredParentFile!, header: header! }) as WorkTask : entry.data as WorkTask;
+					if (!task?.id || !Array.isArray(task.writePaths) || (entry.customType === LEASE_REF_TYPE && !task.runId)) {
+						if (entry.customType === LEASE_REF_TYPE) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "invalid scope record");
+						return;
+					}
+					if (entry.customType === LEASE_REF_TYPE && ((entry.data as any).entityKey !== persistenceKey(task.runId) || (entry.data as any).taskKey !== persistenceKey(task.id))) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "scope selector differs from its bound identity");
+					// Selectors become index keys ONLY after envelope + payload identity verification.
+					const runKey = task.runId ? persistenceKey(task.runId) : `legacy-scope:${persistenceKey(task.id)}`, record = { taskId: task.id, runId: task.runId, ...(entry.customType === LEASE_REF_TYPE ? { reference: entry } : { legacy: legacyScopeView(task) }) };
+					records.set(runKey, record); latest.set(task.id, runKey);
+				});
+				cached = { stamp, header, records, latest, hasV2 };
+				if (parentLeaseScopeCache.size >= 16) parentLeaseScopeCache.delete(parentLeaseScopeCache.keys().next().value!);
+				parentLeaseScopeCache.set(key, cached);
+			}
+			strict ||= cached.hasV2;
+			const selected = cached.records.get(scope.runId ? persistenceKey(scope.runId) : cached.latest.get(scope.id) ?? "");
+			if (!selected || selected.taskId !== scope.id) return { value: null, strict };
+			if (scope.persistenceVersion !== undefined && (scope.persistenceVersion !== 2 || !selected.reference)) return { value: readonly(scope.id), strict: true };
+			const task = selected.reference ? storeForParent().read(selected.reference, { sessionId: String(cached.header!.id), sessionFile: discoveredParentFile, header: cached.header! }) as WorkTask : selected.legacy!;
+			if (selected.reference) {
+				strict = true;
+				if (task.id !== scope.id || task.runId !== selected.runId || !childId) return { value: readonly(scope.id), strict };
+				if (task.sessionId ? task.sessionId !== childId : firstBirth?.id !== task.id || firstBirth?.runId !== task.runId || firstBirth?.persistenceVersion !== 2) return { value: readonly(scope.id), strict };
+			}
+			const cp = isCpProfile || String(task.role).toLowerCase() === "cp", paths = cp ? [] : task.writePaths.filter((path: unknown): path is string => typeof path === "string");
+			return { value: { id: scope.id, writePaths: paths, isReadOnly: cp || task.declaredReadOnly === true || !paths.length || (typeof task.status === "string" && !["running", "uncertain"].includes(task.status)),
+				...(Array.isArray(task.dependsOn) && task.dependsOn.some((dep: any) => dep?.mode === "artifact_ready") ? { speculativeFileOnly: true } : {}) }, strict };
+		} catch { return { value: null, strict }; }
+	};
+	const resolve = (scope: ScopeBirth): ChildTaskScope => {
+		const parent = fromParent(scope);
+		if (parent.value) return parent.value;
+		if (parent.strict) return readonly(scope.id, scope.speculativeFileOnly === true);
+		const paths = isCpProfile ? [] : scope.writePaths.filter((path: unknown): path is string => typeof path === "string");
+		return { id: scope.id, writePaths: paths, isReadOnly: isCpProfile || scope.isReadOnly === true || !paths.length, ...(scope.speculativeFileOnly === true ? { speculativeFileOnly: true } : {}) };
+	};
+	if (structured) return resolve(structured);
 	for (const entry of [...entries].reverse()) {
-		let text = "";
-		if (entry?.type === "message" && entry.message?.role === "user") text = typeof entry.message.content === "string" ? entry.message.content : (entry.message.content ?? []).map((c: any) => c.text || "").join("\n");
-		else if ((entry?.type === "custom_message" || entry?.role === "user") && typeof entry.content === "string") text = entry.content;
-		const host = /^PI_TEAMS_HOST_ROLE:[ \t]*([a-z]+)[ \t]*\r?\nPI_TEAMS_HOST_SCOPE:[ \t]*(\{[^\r\n]*\})[ \t]*(?:\r?\n|$)/.exec(text);
-		if (host) {
-			try {
-				const scope = JSON.parse(host[2]); if (typeof scope.id !== "string" || !Array.isArray(scope.writePaths)) return null;
-				const current = fromParent(scope.id); if (current) return current;
-				const cp = isCpProfile || host[1] === "cp", wp = cp ? [] : scope.writePaths.filter((p: unknown): p is string => typeof p === "string");
-				return { id: scope.id, writePaths: wp, isReadOnly: cp || scope.isReadOnly === true || !wp.length, ...(scope.speculativeFileOnly === true ? { speculativeFileOnly: true } : {}) };
-			} catch { return null; }
-		}
-		const taskIdMatch = /^TEAM_TASK:\s*([^\s\n]+)/m.exec(text); if (!taskIdMatch) continue;
-		const id = taskIdMatch[1].trim(), current = fromParent(id); if (current) return current;
+		const text = textOf(entry), host = hostScope(text); if (host) return resolve(host);
+		const task = /^TEAM_TASK:\s*([^\s\n]+)/m.exec(text); if (!task) continue;
 		const scope = [...text.matchAll(/^SCOPE:\s*[^\s]+\s+role=(\S+)\s+readPaths=(\[[^\]]*\])\s+writePaths=(\[[^\]]*\])(?:\s+speculativeFileOnly=(true|false))?/gm)].at(-1);
-		const role = (scope?.[1] || [...text.matchAll(/^Role:\s*([^\s\n]+)/gm)].at(-1)?.[1] || "").toLowerCase();
-		if (isCpProfile || role === "cp") return { id, writePaths: [], isReadOnly: true, ...(scope?.[4] === "true" ? { speculativeFileOnly: true } : {}) };
-		let wp: string[] = [];
-		if (scope) { try { const parsed = JSON.parse(scope[3]); if (Array.isArray(parsed)) wp = parsed.filter((p: unknown): p is string => typeof p === "string"); } catch { return null; } }
-		else { const raw = [...text.matchAll(/^Write Paths:\s*([^\n]+)/gm)].at(-1)?.[1]?.trim() ?? ""; if (raw && raw.toLowerCase() !== "none") wp = raw.split(",").map(p => p.trim()).filter(Boolean); }
-		return { id, writePaths: wp, isReadOnly: !wp.length, ...(scope?.[4] === "true" ? { speculativeFileOnly: true } : {}) };
+		const role = scope?.[1] || [...text.matchAll(/^Role:\s*([^\s\n]+)/gm)].at(-1)?.[1] || "";
+		if (role.toLowerCase() === "cp") isCpProfile = true;
+		let paths: string[] = [];
+		try { paths = scope ? JSON.parse(scope[3]) : ([...text.matchAll(/^Write Paths:\s*([^\n]+)/gm)].at(-1)?.[1] ?? "").split(",").map(path => path.trim()).filter(path => path && path.toLowerCase() !== "none"); } catch { return null; }
+		return resolve({ id: task[1], writePaths: paths, isReadOnly: isCpProfile || !paths.length, ...(scope?.[4] === "true" ? { speculativeFileOnly: true } : {}) });
 	}
-	return isCpProfile ? { id: "cp-readonly", writePaths: [], isReadOnly: true } : null;
+	return isCpProfile ? readonly("cp-readonly") : null;
 }
 
 export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -3042,7 +3119,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		if (!isSubagentSession) return;
 		const entries = ctx?.sessionManager?.getEntries?.() ?? [];
 		const merged = prompt ? [...entries, { type: "message", message: { role: "user", content: prompt } }] : entries;
-		subagentAssignedTask = detectSubagentTaskAssignment(merged, ctx?.sessionManager?.getHeader?.()?.parentSession) ?? subagentAssignedTask;
+		subagentAssignedTask = detectSubagentTaskAssignment(merged, ctx?.sessionManager?.getHeader?.()?.parentSession, { childSessionId: ctx?.sessionManager?.getSessionId?.() }) ?? subagentAssignedTask;
 		if (!hostedRole) {
 			const texts = merged.filter((entry: any) => entry.type === "message" && entry.message?.role === "user").map((entry: any) => typeof entry.message.content === "string" ? entry.message.content : (entry.message.content ?? []).map((part: any) => part.text ?? "").join("\n"));
 			for (const text of texts.reverse()) {
@@ -3080,17 +3157,103 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	let lastPersistedJson = "";
 	let lastPersistedState: TeamState | null = null;
 	let persistNeedsRetry = false;
+	let persistedRuns: RunRecord[] = [];
+	let persistedUnavailableEntryAt: Partial<Record<Role, number>> = {};
+	let persistenceFailure: string | undefined, persistenceWriteError: string | undefined;
+	let sidecarStore: TeamSidecarStore | undefined;
+	function getSidecarStore(): TeamSidecarStore { return sidecarStore ??= new TeamSidecarStore(dir); }
+	function sdkPersistenceContext(ctx: any = ctxStore.current): PersistenceContext | undefined {
+		const manager = ctx?.sessionManager, file = manager?.getSessionFile?.();
+		// Opaque/in-memory adapters retain the legacy format. A v2 read failure NEVER uses this path.
+		if (typeof file !== "string" || typeof manager?.getLeafId !== "function" || typeof manager?.getEntry !== "function" || typeof manager?.getHeader !== "function") return undefined;
+		return { sessionId: manager.getSessionId(), sessionFile: file, header: manager.getHeader() };
+	}
+	function persistenceMessage(): string {
+		return `Team persistence is blocked: ${persistenceFailure ?? persistenceWriteError ?? "an append is pending"}. Restore the owned sidecars/journal and reconcile; do not start an empty ledger, release uncertain scopes or launch another child.`;
+	}
+	function assertPersistenceReadable(): void { if (persistenceFailure) throw new TeamPersistenceError("TEAM_PERSISTENCE_BLOCKED", persistenceMessage()); }
+	function readPersistenceData(entry: PersistenceEntry, ctx: any = ctxStore.current): unknown {
+		try {
+			const context = sdkPersistenceContext(ctx);
+			if (!context) throw new TeamPersistenceError("TEAM_PERSISTENCE_CONTEXT", "v2 references require a branch-aware persistent SDK context");
+			return getSidecarStore().read(entry, context);
+		} catch (error) {
+			persistenceFailure = error instanceof Error ? error.message : String(error);
+			stopSchedulerDaemon();
+			throw error;
+		}
+	}
+	function publishPersistence(kind: PersistenceKind, payload: unknown, identity: { entityKey?: string; taskKey?: string } = {}, ctx: any = ctxStore.current): void {
+		assertPersistenceReadable();
+		try {
+			const context = sdkPersistenceContext(ctx);
+			if (!context) {
+				if (kind === "state") throw new TeamPersistenceError("TEAM_PERSISTENCE_CONTEXT", "a v2 checkpoint lost its persistent SDK context");
+				if ((ctx?.sessionManager?.getEntries?.() ?? []).some(isPersistenceEntry)) throw new TeamPersistenceError("TEAM_PERSISTENCE_CONTEXT", "cannot downgrade an existing v2 journal to an empty/opaque adapter");
+				pi.appendEntry(kind === "state" ? STATE_TYPE : kind === "lease" ? "team-child-lease" : RUN_TYPE, structuredClone(payload));
+				return;
+			}
+			if (!existsSync(context.sessionFile) && (ctx.sessionManager.getEntries() as any[]).some(entry => entry.type === "message" && ["user", "assistant"].includes(entry.message?.role))) {
+				throw new TeamPersistenceError("TEAM_PERSISTENCE_JOURNAL", "a conversation journal disappeared; refusing to recreate it");
+			}
+			const anchor = persistenceAnchor(ctx.sessionManager), ref = getSidecarStore().prepare(kind, payload, context, anchor, identity);
+			pi.appendEntry(persistenceType(kind), structuredClone(ref));
+			const leaf = ctx.sessionManager.getLeafId(), entry = ctx.sessionManager.getEntry(leaf) as PersistenceEntry;
+			if (leaf === anchor.parentId || entry?.customType !== persistenceType(kind) || (entry.data as any)?.checkpointId !== ref.checkpointId) throw new TeamPersistenceError("TEAM_PERSISTENCE_NOT_COMMITTED", "SDK did not append the prepared reference");
+			syncPersistenceJournal(context.sessionFile, entry, kind !== "state");
+			normalizePersistenceContext(context); // A changed header/file cannot authorize a launch.
+		} catch (error) {
+			persistNeedsRetry = true;
+			persistenceWriteError = error instanceof Error ? error.message : String(error);
+			throw error; // Proven no-child compensation may still settle its reservation on a transient failure.
+		}
+	}
+	function appendRun(record: RunRecord): void {
+		const snapshot = structuredClone(record);
+		publishPersistence("run", snapshot, { entityKey: persistenceKey(snapshot.taskId) });
+		// Preserve every immutable runtime event, not the mutable UI `runs` array's latest-row aliases.
+		persistedRuns.push(snapshot);
+	}
+	function persistenceLaunchBarrier(ctx: any = ctxStore.current): void {
+		try {
+			requireStablePersistence(); persist();
+			const context = sdkPersistenceContext(ctx);
+			if (context) { syncPersistenceJournal(context.sessionFile, ctx.sessionManager.getEntry(ctx.sessionManager.getLeafId()), true); normalizePersistenceContext(context); }
+			else if (typeof ctx?.sessionManager?.getLeafId === "function" && !ctx.sessionManager.getSessionFile?.()) throw new TeamPersistenceError("TEAM_PERSISTENCE_NOT_DURABLE", "an in-memory parent cannot launch persistent team work");
+		} catch (error) {
+			// This guard is called ONLY before either real launcher API is invoked.
+			throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { launchAccepted: false });
+		}
+	}
+	function requireStablePersistence(): void {
+		assertPersistenceReadable();
+		if (persistNeedsRetry) persist();
+		if (persistNeedsRetry) throw new TeamPersistenceError("TEAM_PERSISTENCE_PENDING", persistenceMessage());
+	}
 	const appendState = (customType: string, data: TeamState | TeamStateDelta): void => {
-		try { pi.appendEntry(customType, data); persistNeedsRetry = false; }
-		catch (error) { persistNeedsRetry = true; throw error; }
+		assertPersistenceReadable();
+		try { pi.appendEntry(customType, data); persistNeedsRetry = false; persistenceWriteError = undefined; }
+		catch (error) { persistNeedsRetry = true; persistenceWriteError = error instanceof Error ? error.message : String(error); throw error; }
 	};
 	let agentToolUnavailable = false;
 	let lastChildGcAt = 0;
 	let lastWorktreeGcAt = 0;
 	const persist = () => {
+		assertPersistenceReadable();
 		const snap = structuredClone(state);
 		const json = JSON.stringify(snap);
-		if (json === lastPersistedJson) return;
+		if (json === lastPersistedJson && !persistNeedsRetry) return;
+		if (sdkPersistenceContext()) {
+			const unavailable = { ...persistedUnavailableEntryAt }, now = Date.now();
+			if (JSON.stringify(lastPersistedState?.unavailable) !== JSON.stringify(snap.unavailable)) for (const role of ROLES) {
+				if (snap.unavailable[role]) unavailable[role] = now; else delete unavailable[role];
+			}
+			const checkpoint: TeamCheckpoint = { v: 2, state: snap, runs: persistedRuns, replay: { roleModelAt: { ...roleModelUpdatedAt }, roleThinkingAt: { ...roleThinkingUpdatedAt }, lastUnavailableEntryAt: unavailable } };
+			publishPersistence("state", checkpoint);
+			lastPersistedJson = json; lastPersistedState = snap; persistedUnavailableEntryAt = unavailable;
+			persistNeedsRetry = false; persistenceWriteError = undefined;
+			return;
+		}
 		if (lastPersistedState && json.length > DELTA_PERSIST_THRESHOLD_BYTES) {
 			const delta = computeStateDelta(lastPersistedState, snap);
 			const deltaJson = JSON.stringify(delta);
@@ -3108,6 +3271,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 	function setStatusText(ctx: ExtensionContext): void {
 		if (!ctx.hasUI) return;
+		if (persistenceFailure || persistenceWriteError) { ctx.ui.setStatus(STATUS_KEY, "TEAM RECOVERY REQUIRED · persistence blocked"); return; }
 		const label = state.enabled ? `TEAM CP ${state.mode} main:${cfg.mainModelPolicy}${state.draining ? " DRAIN" : ""}` : "TEAM off";
 		const calls = `cp ${state.calls.cp} bk ${state.calls.booker} · 无额度/并发上限`;
 		const goal = state.goal ? ` 已审核${state.goal.rounds}轮` : "";
@@ -3279,9 +3443,17 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		lastObservedCfgSig = snap.sig;
 		// getEntries includes abandoned branches; only the active path owns current obligations.
 		const entries = activeEntries(ctx);
-		const restored = stateFromEntries(entries, cfg, Date.now(), { configMtimeMs: snap.configMtimeMs });
+		// A missing SDK parent/leaf must not masquerade as a fresh active branch.
+		if (typeof (ctx.sessionManager as any).getLeafId === "function") {
+			const leaf = (ctx.sessionManager as any).getLeafId();
+			if ((leaf && !entries.length) || (entries.length && entries[0].parentId != null)) throw new TeamPersistenceError("TEAM_PERSISTENCE_BRANCH", "active SDK ancestry is incomplete");
+			for (let i = 1; i < entries.length; i++) if (entries[i].parentId !== entries[i - 1].id) throw new TeamPersistenceError("TEAM_PERSISTENCE_BRANCH", "active SDK chain has a missing parent");
+		}
+		const restored = stateFromEntries(entries, cfg, Date.now(), { configMtimeMs: snap.configMtimeMs, resolvePersistence: entry => readPersistenceData(entry, ctx) });
 		state = restored.state;
 		runs = restored.runs;
+		persistedRuns = structuredClone(restored.runs);
+		persistedUnavailableEntryAt = { ...restored.lastUnavailableEntryAt };
 		roleModelUpdatedAt = { ...restored.roleModelAt };
 		roleThinkingUpdatedAt = { ...restored.roleThinkingAt };
 		for (const role of ROLES) {
@@ -3294,7 +3466,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				delete roleThinkingUpdatedAt[role];
 			}
 		}
-		const hasSavedState = entries.some(e => e?.type === "custom" && (e.customType === STATE_TYPE || e.customType === STATE_DELTA_TYPE));
+		const hasSavedState = entries.some(e => e?.type === "custom" && (e.customType === STATE_TYPE || e.customType === STATE_DELTA_TYPE || e.customType === STATE_REF_TYPE));
 		if (hasSavedState && restored.reconciled && restored.preReconcile) {
 			const preState = { ...structuredClone(state), ...restored.preReconcile };
 			lastPersistedJson = JSON.stringify(preState);
@@ -3309,7 +3481,28 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		return { hasSavedState, reconciled: restored.reconciled };
 	}
 
+	function restorePersistenceSafely(ctx: ExtensionContext): { hasSavedState: boolean; reconciled: boolean } | undefined {
+		try {
+			const needsDurability = Boolean(persistenceFailure || persistenceWriteError || persistNeedsRetry);
+			const meta = restoreFromSession(ctx);
+			loadLeases(ctx); loadRecoveredKeys(activeEntries(ctx));
+			const context = sdkPersistenceContext(ctx);
+			if (needsDurability && context) syncPersistenceJournal(context.sessionFile, (ctx.sessionManager as any).getEntry((ctx.sessionManager as any).getLeafId()), true);
+			persistenceFailure = undefined; persistenceWriteError = undefined; persistNeedsRetry = false;
+			return meta;
+		} catch (error) {
+			persistenceFailure = error instanceof Error ? error.message : String(error);
+			stopSchedulerDaemon();
+			if (ctx.hasUI) { setStatusText(ctx); ctx.ui.notify(persistenceMessage(), "error"); }
+			return undefined;
+		}
+	}
+	function persistenceToolRejection(): any | undefined {
+		try { requireStablePersistence(); return undefined; }
+		catch { return { content: [{ type: "text", text: persistenceMessage() }], isError: true, details: { persistenceBlocked: true } }; }
+	}
 	function board(): WorkLedger {
+		if (persistenceFailure && !state.ledger) throw new TeamPersistenceError("TEAM_PERSISTENCE_BLOCKED", "unverified state cannot initialize a fresh ledger");
 		if (!state.ledger) {
 			state.ledger = newLedger();
 			if (state.goal && state.goal.status !== "complete") {
@@ -3338,10 +3531,26 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	const leases = new Map<string, WorkTask>();
 	const LEASE_TYPE = "team-child-lease";
 	function loadLeases(ctx: ExtensionContext): void {
-		leases.clear();
-		for (const entry of ctx.sessionManager.getEntries() as Array<{ type?: string; customType?: string; data?: WorkTask }>) {
-			if (entry.type === "custom" && entry.customType === LEASE_TYPE && entry.data?.runId && entry.data.id) leases.set(entry.data.runId, projectChildLease(entry.data));
+		const next = new Map<string, WorkTask>(), pending = new Map<string, PersistenceEntry>();
+		for (const entry of ctx.sessionManager.getEntries() as PersistenceEntry[]) {
+			if (entry.type !== "custom") continue;
+			if (entry.customType === LEASE_TYPE) {
+				const task = entry.data as WorkTask;
+				if (task?.runId && task.id) { next.set(task.runId, projectChildLease(task)); pending.delete(persistenceKey(task.runId)); }
+			}
+			if (entry.customType === LEASE_REF_TYPE) {
+				const key = (entry.data as any)?.entityKey;
+				if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "lease reference has no verified run selector");
+				pending.set(key, entry);
+			}
 		}
+		// Hydrate only the latest record per run; never retain all historical lease bodies.
+		for (const [key, entry] of pending) {
+			const task = readPersistenceData(entry, ctx) as WorkTask;
+			if (!task?.runId || !task.id || persistenceKey(task.runId) !== key || persistenceKey(task.id) !== (entry.data as any).taskKey) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "lease identity differs from its selector");
+			next.set(task.runId, projectChildLease(task));
+		}
+		leases.clear(); for (const [key, task] of next) leases.set(key, task);
 	}
 	function writeLease(task: WorkTask): void {
 		if (!task.runId) return;
@@ -3351,12 +3560,18 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			parentSessionFile: prior?.parentSessionFile ?? ctxStore.current?.sessionManager.getSessionFile?.(),
 		});
 		if (JSON.stringify(prior) === JSON.stringify(snapshot)) return;
-		pi.appendEntry(LEASE_TYPE, snapshot);
+		publishPersistence("lease", snapshot, { entityKey: persistenceKey(task.runId), taskKey: persistenceKey(task.id) });
 		leases.set(task.runId, snapshot);
 	}
+	function runFromEntry(entry: PersistenceEntry, ctx: any = ctxStore.current): RunRecord | undefined {
+		if (entry?.type !== "custom") return undefined;
+		const run = entry.customType === RUN_TYPE ? entry.data : entry.customType === RUN_REF_TYPE ? readPersistenceData(entry, ctx) : undefined;
+		return run && typeof (run as RunRecord).taskId === "string" ? run as RunRecord : undefined;
+	}
 	function sessionRuns(): RunRecord[] {
-		const entries = ctxStore.current?.sessionManager.getEntries() ?? [];
-		return (entries as Array<{ type?: string; customType?: string; data?: RunRecord }>).filter(e => e.type === "custom" && e.customType === RUN_TYPE && e.data?.taskId).map(e => e.data!);
+		const out: RunRecord[] = [];
+		for (const entry of (ctxStore.current?.sessionManager.getEntries() ?? []) as PersistenceEntry[]) { const run = runFromEntry(entry); if (run) out.push(run); }
+		return out;
 	}
 	function legacyHeld(sessionId: string): boolean {
 		const run = sessionRuns().reverse().find(r => r.sessionId === sessionId);
@@ -3589,7 +3804,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	}
 
 	async function refreshHostedNotifications(ctx: any, options: { inlineNotices?: InlineSubagentNotice[] } = {}): Promise<void> {
-		if (!toolLauncher || hostedHarvestActive || disposed || isSubagentSession) return;
+		if (!toolLauncher || hostedHarvestActive || disposed || isSubagentSession || persistenceFailure) return;
 		hostedHarvestActive = true;
 		const prevSink = activeInlineNoticeSink;
 		if (options.inlineNotices) activeInlineNoticeSink = options.inlineNotices;
@@ -3646,6 +3861,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	}
 
 	function refreshNativeNotifications(ctx: ExtensionContext): void {
+		if (persistenceFailure) return;
 		let dirty = false;
 		for (const entry of ctx.sessionManager.getEntries() as Array<{ type?: string; customType?: string; timestamp?: string; details?: Record<string, unknown> }>) {
 			if (entry.type !== "custom_message" || entry.customType !== "pi-web:subagent-notification") continue;
@@ -4071,18 +4287,21 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		if (transportProblem) throw new Error(transportProblem);
 		if (!runs.some(r => r.taskId === runId)) {
 			const receipt: RunRecord = { taskId: runId, role, description, status: "running", at: new Date().toISOString(), executionTransport: hosted ? "hosted" : "native" };
-			runs.push(receipt); pi.appendEntry(RUN_TYPE, receipt);
+			runs.push(receipt); appendRun(receipt);
 		}
 		if (task) task.executionTransport = hosted ? "hosted" : "native";
 		if (scopedTask?.worktreeOwned && scopedTask.isolation === "worktree" && scopedTask.worktreePath) runnerOptions.cwd = scopedTask.worktreePath;
 		const record = [...runs].reverse().find(r => r.taskId === runId);
 		if (record) record.executionTransport = hosted ? "hosted" : "native";
+		const childScope = scopedTask ? { id: scopedTask.id, writePaths: [...scopedTask.writePaths], isReadOnly: role === "cp" || scopedTask.declaredReadOnly === true || scopedTask.writePaths.length === 0, speculativeFileOnly: hasArtifactReadyDependencies(scopedTask),
+			...(sdkPersistenceContext(ctx) ? { persistenceVersion: 2 as const, persistenceDirectory: dir, runId } : {}) } : undefined;
+		persistenceLaunchBarrier(ctx);
 		const outcome = hosted ? await launchHostedSubagent({
 			subagent_type: role, prompt, description, run_in_background: runInBackground, resume,
 			model: typeof params.model === "string" ? params.model : undefined,
 			thinking: typeof params.thinking === "string" ? params.thinking : undefined,
 			run_id: runId, wait_timeout: typeof params.wait_timeout === "number" ? params.wait_timeout : undefined,
-			scope: scopedTask ? { id: scopedTask.id, writePaths: [...scopedTask.writePaths], isReadOnly: role === "cp" || scopedTask.declaredReadOnly === true || scopedTask.writePaths.length === 0, speculativeFileOnly: hasArtifactReadyDependencies(scopedTask) } : undefined,
+			scope: childScope,
 		}, hostedOptions(ctx), signal) : await launchNativeSubagent({
 			subagent_type: role,
 			prompt,
@@ -4092,12 +4311,12 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			model: typeof params.model === "string" ? params.model : undefined,
 			thinking: typeof params.thinking === "string" ? params.thinking : undefined,
 			run_id: typeof params.run_id === "string" ? params.run_id : undefined,
-			scope: scopedTask ? { id: scopedTask.id, writePaths: [...scopedTask.writePaths], isReadOnly: role === "cp" || scopedTask.declaredReadOnly === true || scopedTask.writePaths.length === 0, speculativeFileOnly: hasArtifactReadyDependencies(scopedTask) } : undefined,
+			scope: childScope,
 		}, runnerOptions, signal);
 
 		if (record && outcome.sessionId) {
 			record.sessionId = outcome.sessionId;
-			pi.appendEntry(RUN_TYPE, { ...record });
+			appendRun(record);
 		}
 		if (outcome.isError) {
 			return {
@@ -4164,7 +4383,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				state.tasks += 1;
 				const record: RunRecord = { taskId: runIdArg, role, description: typeof args.description === "string" ? args.description : "", status: "running", at: new Date().toISOString() };
 				runs.push(record);
-				pi.appendEntry(RUN_TYPE, record);
+				appendRun(record);
 				persist();
 			} catch (error) {
 				// Accounting failed before executeNativeAgent was invoked: this adapter can prove no launch.
@@ -4439,7 +4658,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 	/** Process-wide completion listener for natively launched children (see team-runner onSubagentComplete). */
 	function handleNativeChildComplete(info: ChildCompletion): void {
-		if (disposed || isSubagentSession || !state.enabled) return;
+		if (disposed || isSubagentSession || !state.enabled || persistenceFailure) return;
 		const currentParent = parentSessionId || ctxStore.current?.sessionManager?.getSessionId?.() || "";
 		if (!currentParent || info.parentSessionId !== currentParent) return;
 		const { sessionId } = info;
@@ -4607,6 +4826,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	const unsubscribeNativeCompletion = onSubagentComplete(handleNativeChildComplete);
 
 	async function schedulerPump(ctx: any, maxSlots = 20): Promise<{ launched: string[]; errors: string[]; backfillCount: number }> {
+		try { requireStablePersistence(); } catch { return { launched: [], errors: [persistenceMessage()], backfillCount: 0 }; }
 		if (!state.enabled || isSubagentSession) return { launched: [], errors: [], backfillCount: 0 };
 		// Batch 2 §2.4 + rework-H2 fix: drain mode blocks NEW backlog work but must never stall
 		// settlement of work already in flight. A reviewer spawned for a worker that was running
@@ -4883,7 +5103,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 	let daemonTimer: NodeJS.Timeout | null = null;
 	function ensureSchedulerDaemon(ctx?: any): void {
-		if (daemonTimer || isSubagentSession || agentToolUnavailable) return;
+		if (daemonTimer || isSubagentSession || agentToolUnavailable || persistenceFailure) return;
 		if (ctx) captureToolLauncher(ctx);
 		daemonTimer = setInterval(async () => {
 			if (!state.enabled || isSubagentSession || isPumpActive || agentToolUnavailable) return;
@@ -4915,7 +5135,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		dryRun = false,
 		opts: { includeInactiveParents?: boolean; mode?: "archive" | "delete"; pruneOrphanSidecars?: boolean; workerCooldownMs?: number; reviewerCooldownMs?: number } = {},
 	): ChildGcResult | null {
-		if (!state.enabled || isSubagentSession || !parentSessionId) return null;
+		if (!state.enabled || isSubagentSession || !parentSessionId || persistenceFailure || persistNeedsRetry) return null;
 		if (!force && !cfg.autoGcChildSessions) return null;
 		const now = Date.now();
 		if (!force && (now - lastChildGcAt) < 10 * 60_000) return null;
@@ -4983,7 +5203,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		dryRun = false,
 		opts: { deleteMergedBranches?: boolean } = {},
 	): WorktreeCleanupResult | null {
-		if (!state.enabled || isSubagentSession) return null;
+		if (!state.enabled || isSubagentSession || persistenceFailure || persistNeedsRetry) return null;
 		if (!force && !cfg.autoGcChildSessions) return null;
 		const now = Date.now();
 		if (!force && (now - lastWorktreeGcAt) < 10 * 60_000) return null;
@@ -5148,8 +5368,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		recoveredReceipts.clear();
 		for (const entry of Array.isArray(entries) ? entries : []) {
 			const e = entry as { type?: string; customType?: string; data?: unknown };
-			if (e?.type !== "custom" || e.customType !== RUN_TYPE || !isObject(e.data)) continue;
-			const run = e.data as RunRecord;
+			const run = runFromEntry(e);
+			if (!run) continue;
 			if (run.status === "reported" && run.sessionId && run.messageId) {
 				const key = recoveryKey(run.sessionId, run.messageId);
 				recoveredKeys.add(key);
@@ -5183,7 +5403,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			sourceLine: report.source.line,
 		};
 		runs.push(record);
-		pi.appendEntry(RUN_TYPE, record);
+		appendRun(record);
 		syncLease(record.taskId, report.sessionId, "reported");
 		if (observeTask(board(), record.taskId, report.sessionId, "reported")) persist();
 		return true;
@@ -5230,8 +5450,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				}
 				continue;
 			}
-			if (e?.type !== "custom" || e.customType !== RUN_TYPE || !isObject(e.data)) continue;
-			const run = e.data as RunRecord;
+			const run = runFromEntry(e);
+			if (!run) continue;
 			if (!run.sessionId || run.status === "reported") continue;
 			const status = run.status === "ok"
 				? "completed"
@@ -5497,9 +5717,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			}
 		}
 		runs = [];
-		const restoredMeta = restoreFromSession(ctx);
-		loadRecoveredKeys(activeEntries(ctx));
-		loadLeases(ctx);
+		const restoredMeta = restorePersistenceSafely(ctx);
+		if (!restoredMeta) return;
 		if (state.enabled && !isSubagentSession) {
 			const missingLedger = !state.ledger, priorCapabilities = JSON.stringify(state.transportCapabilities);
 			board(); // Transport/cwd facts are refreshed even when a restored ledger needs no repair.
@@ -5592,7 +5811,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		yieldedBlockerWarnedDigest = "";
 		yieldedTrickleWarnedDigest = "";
 		parentScoutUsed = 0;
-		restoreFromSession(ctx); loadRecoveredKeys(activeEntries(ctx)); loadLeases(ctx);
+		if (!restorePersistenceSafely(ctx)) return;
 		if (state.enabled && !isSubagentSession && !state.ledger) { board(); persist(); }
 		setStatusText(ctx);
 	});
@@ -5607,6 +5826,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		(ledger.pendingInputIds ??= []).push(receipt.id); persist();
 	});
 	pi.on("before_agent_start", async (event, ctx) => {
+		if (!persistenceFailure && persistNeedsRetry) { try { requireStablePersistence(); } catch { /* surface the pending write below */ } }
+		if (persistenceFailure || persistenceWriteError) return { systemPrompt: event.systemPrompt + "\n\n[TEAM PERSISTENCE RECOVERY REQUIRED]\n" + persistenceMessage() };
 		if (!isSubagentSession) syncLiveRoleConfig(ctx, { persistIfChanged: state.enabled });
 		if (!state.enabled || isSubagentSession) return;
 		parentScoutUsed = 0;
@@ -5714,8 +5935,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 
 	// Refresh current obligations on EVERY model request, including post-compaction/retry turns.
 	pi.on("context", async (event, ctx) => {
-		if (!state.enabled || isSubagentSession) return;
 		captureToolLauncher(ctx);
+		if (!persistenceFailure && persistNeedsRetry) { try { requireStablePersistence(); } catch { /* preserve the unaccepted receipt for a bounded later retry */ } }
+		if (persistenceFailure || persistenceWriteError) return { messages: [...event.messages, { role: "custom" as const, customType: "team-persistence-blocked", content: persistenceMessage(), display: false, timestamp: Date.now() }] };
+		if (!state.enabled || isSubagentSession) return;
 		ensureSchedulerDaemon(ctx);
 		refreshNativeNotifications(ctx);
 		const messages = event.messages.filter(message => !("customType" in message && message.customType === "team-work-ledger"));
@@ -5729,6 +5952,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event, ctx) => {
 		captureToolLauncher(ctx);
 		const toolName = String(event.toolName).toLowerCase();
+		if (!isSubagentSession && (persistenceFailure || persistNeedsRetry)) {
+			const rejection = persistenceToolRejection();
+			if (rejection && !["read", "grep", "find", "ls"].includes(toolName)) return { block: true, reason: persistenceMessage() };
+		}
 
 		if (isSubagentSession) {
 			refreshHostedRole(ctx);
@@ -5739,6 +5966,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					subagentAssignedTask = detectSubagentTaskAssignment(
 						ctx.sessionManager.getEntries() as any[],
 						ctx.sessionManager.getHeader?.()?.parentSession,
+						{ childSessionId: ctx.sessionManager.getSessionId?.() },
 					);
 				} catch {
 					// ignore
@@ -5919,7 +6147,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			persist();
 			const record: RunRecord = { taskId: programmatic.runId, role, description, status: "running", at: new Date().toISOString() };
 			runs.push(record);
-			pi.appendEntry(RUN_TYPE, record);
+			appendRun(record);
 			setStatusText(ctx);
 			return;
 		}
@@ -6025,7 +6253,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		persist();
 		const record: RunRecord = { taskId, role, description, status: "running", at: new Date().toISOString() };
 		runs.push(record);
-		pi.appendEntry(RUN_TYPE, record);
+		appendRun(record);
 		setStatusText(ctx);
 		return;
 	});
@@ -6094,7 +6322,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			const prior = [...runs].reverse().find(run => run.sessionId === sessionId);
 			if (prior) {
 				const record: RunRecord = { ...prior, status: normalizeNativeStatus(observed) === "completed" ? "ok" : "interrupted", at: new Date().toISOString() };
-				runs.push(record); pi.appendEntry(RUN_TYPE, record);
+				runs.push(record); appendRun(record);
 			}
 			// If a completed reviewer task was just retrieved, settle its verdict immediately so the parent
 			// sees the updated worker status (done/ready/blocked) on the very next turn without wasted calls.
@@ -6273,7 +6501,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				...(typeof details?.status === "string" ? { hostStatus: details.status } : {}),
 			};
 			runs.push(record);
-			pi.appendEntry(RUN_TYPE, record);
+			appendRun(record);
 		}
 		syncLease(tracked.taskId, sessionId, recovered ? "reported" : normalizeNativeStatus(observedNative), failed);
 		observeTask(board(), tracked.taskId, sessionId, recovered ? "reported" : normalizeNativeStatus(observedNative), failed);
@@ -6410,6 +6638,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		} as never,
 		async execute(_id, rawParams, _signal, _update, ctx) {
 			captureToolLauncher(ctx);
+			const persistenceRejection = persistenceToolRejection(); if (persistenceRejection) return persistenceRejection;
 			if (!state.enabled || isSubagentSession) return { content: [{ type: "text" as const, text: "Only the enabled main CP parent can access team_tasks." }], isError: true, details: {} };
 			const params = rawParams as Record<string, unknown>;
 			refreshNativeNotifications(ctx);
@@ -6872,6 +7101,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		} as never,
 		async execute(_id, rawParams, _sig, _up, ctx) {
 			captureToolLauncher(ctx);
+			const persistenceRejection = persistenceToolRejection(); if (persistenceRejection) return persistenceRejection;
 			if (!state.enabled || isSubagentSession) return { content: [{ type: "text" as const, text: "Only the enabled main CP parent can run team_dispatch." }], isError: true, details: {} };
 			// Batch 2 §2.4: drain mode gates explicit dispatch too; in-flight work is untouched.
 			if (state.draining) return { content: [{ type: "text" as const, text: `Drain mode active since ${state.draining.at}${state.draining.reason ? ` (${state.draining.reason})` : ""}: NO new tasks may launch. In-flight children finish normally. Run /team resume to continue dispatching.` }], isError: true, details: {} };
@@ -6917,6 +7147,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		} as never,
 		async execute(_toolCallId, rawParams, _sig, _up, ctx) {
 			captureToolLauncher(ctx);
+			const persistenceRejection = persistenceToolRejection(); if (persistenceRejection) return persistenceRejection;
 			if (isSubagentSession) {
 				return {
 					content: [{ type: "text" as const, text: "Child/subagent sessions cannot record the parent team_goal audit; only the main-session CP parent can. State unchanged." }],
@@ -7147,6 +7378,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		handler: async (args, ctx) => {
 			const cmdCtx = ctx as ExtensionCommandContext;
 			captureToolLauncher(ctx);
+			if (persistenceFailure || persistenceWriteError) {
+				if (args.trim() === "reconcile" && restorePersistenceSafely(ctx)) { ctx.ui.notify("Persistence verified; original obligations and leases restored. Retry the pending operation.", "info"); return; }
+				ctx.ui.notify(persistenceMessage(), "error"); return;
+			}
 			if (!isSubagentSession) syncLiveRoleConfig(ctx, { persistIfChanged: state.enabled });
 			const [sub, ...rest] = args.trim().split(/\s+/);
 			const arg1 = (rest[0] ?? "").toLowerCase();

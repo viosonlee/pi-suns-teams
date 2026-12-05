@@ -127,7 +127,7 @@ export interface AgentCallParams {
 	/** Ledger run id; recorded on markers so recovery can bind terminal evidence to this attempt. */
 	run_id?: string;
 	/** Authoritative task write scope passed by the parent dispatcher (persisted in pi-web:subagent). */
-	scope?: { id: string; writePaths: string[]; isReadOnly?: boolean; speculativeFileOnly?: boolean };
+	scope?: { id: string; writePaths: string[]; isReadOnly?: boolean; speculativeFileOnly?: boolean; persistenceVersion?: 2; persistenceDirectory?: string; runId?: string };
 }
 
 /** タスクの識別子を残し、役割説明から独立した短い会話名を作る。 */
@@ -374,7 +374,7 @@ function createChildSessionFile(
 	description: string,
 	prompt: string,
 	runId: string | undefined,
-	scope?: { id: string; writePaths: string[]; isReadOnly?: boolean },
+	scope?: AgentCallParams["scope"],
 ): void {
 	const now = new Date().toISOString();
 	const header = {
