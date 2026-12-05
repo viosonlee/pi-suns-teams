@@ -34,6 +34,7 @@ import { parseReviewReport } from "../team-review.ts";
 import {
 	TeamSidecarStore, TeamPersistenceError, STATE_REF_TYPE, LEASE_REF_TYPE, RUN_REF_TYPE,
 	isPersistenceEntry, persistenceAnchor, persistenceKey, persistenceType, syncPersistenceJournal, normalizePersistenceContext,
+	LEGACY_REFERENCE_TYPES, legacyPersistenceKind, restoreLegacyPersistenceEntry, legacyLeaseSelector,
 	readPersistenceSessionHeader, streamPersistenceEntries, clonePersistenceJson,
 	type PersistenceContext, type PersistenceEntry, type PersistenceKind,
 } from "../team-persistence.ts";
@@ -1088,7 +1089,13 @@ export function computeStateDelta(prev: TeamState, next: TeamState): TeamStateDe
 }
 
 export function applyStateDelta(state: TeamState, delta: TeamStateDelta, cfg: TeamConfig): TeamState {
-	const next = structuredClone(state) as unknown as Record<string, unknown>;
+	return applyStateDeltaInternal(state, delta, cfg, false);
+}
+function applyStateDeltaInternal(state: TeamState, delta: TeamStateDelta, cfg: TeamConfig, replayOwned: boolean): TeamState {
+	// Only the replay loop owns its normalized/decoded state exclusively. Public
+	// callers keep the original pure deep-copy contract; incoming patch values are
+	// always cloned below. Avoid cloning every untouched task for every old delta.
+	const next = (replayOwned ? { ...state } : structuredClone(state)) as unknown as Record<string, unknown>;
 	if (delta.top && typeof delta.top === "object") {
 		for (const [k, v] of Object.entries(delta.top)) next[k] = structuredClone(v);
 	}
@@ -1314,17 +1321,25 @@ export function stateFromEntries(
 	const roleModelAt: Partial<Record<Role, number>> = {};
 	const roleThinkingAt: Partial<Record<Role, number>> = {};
 	const source = Array.isArray(entries) ? entries : [];
+	// Offline qualification may stream validated legacy rows without retaining a huge journal.
+	const streamed = !Array.isArray(entries) && entries !== null && typeof entries === "object"
+		&& typeof (entries as Iterable<unknown>)[Symbol.iterator] === "function" ? entries as Iterable<unknown> : undefined;
+	const restoreCheckpoint = (entry: PersistenceEntry) => {
+		if (!options.resolvePersistence) throw new TeamPersistenceError("TEAM_PERSISTENCE_RESOLVER", "v2 checkpoint requires its owned sidecar");
+		const snapshot = checkedCheckpoint(options.resolvePersistence(entry));
+		state = normalizedSavedState(snapshot.state, cfg);
+		runs.length = 0;
+		for (const run of snapshot.runs) runs.push(run);
+		for (const map of [roleModelAt, roleThinkingAt, lastUnavailableEntryAt]) for (const key of Object.keys(map)) delete map[key as Role];
+		Object.assign(roleModelAt, snapshot.replay.roleModelAt); Object.assign(roleThinkingAt, snapshot.replay.roleThinkingAt);
+		Object.assign(lastUnavailableEntryAt, snapshot.replay.lastUnavailableEntryAt);
+	};
 	let replayStart = 0;
 	// Each v2 checkpoint is complete and self-contained. Do not hydrate every historical full state.
 	for (let i = source.length - 1; i >= 0; i--) {
 		const entry = source[i] as PersistenceEntry;
 		if (entry?.type !== "custom" || entry.customType !== STATE_REF_TYPE) continue;
-		if (!options.resolvePersistence) throw new TeamPersistenceError("TEAM_PERSISTENCE_RESOLVER", "v2 checkpoint requires its owned sidecar");
-		const snapshot = checkedCheckpoint(options.resolvePersistence(entry));
-		state = normalizedSavedState(snapshot.state, cfg);
-		for (const run of snapshot.runs) runs.push(run);
-		Object.assign(roleModelAt, snapshot.replay.roleModelAt); Object.assign(roleThinkingAt, snapshot.replay.roleThinkingAt);
-		Object.assign(lastUnavailableEntryAt, snapshot.replay.lastUnavailableEntryAt);
+		restoreCheckpoint(entry);
 		replayStart = i + 1;
 		break;
 	}
@@ -1340,9 +1355,14 @@ export function stateFromEntries(
 			else if (nextT !== prevThinking?.[role]) roleThinkingAt[role] = stamp;
 		}
 	};
-	for (const entry of source.slice(replayStart)) {
-		const e = entry as PersistenceEntry;
+	for (const entry of streamed ?? source.slice(replayStart)) {
+		let e = entry as PersistenceEntry;
 		if (e?.type !== "custom") continue;
+		if (e.customType === STATE_REF_TYPE) { restoreCheckpoint(e); continue; }
+		if (legacyPersistenceKind(e)) {
+			if (!options.resolvePersistence) throw new TeamPersistenceError("TEAM_PERSISTENCE_RESOLVER", "archived legacy event requires its verified sidecar");
+			e = restoreLegacyPersistenceEntry(e, options.resolvePersistence(e));
+		}
 		const entryMs = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
 		if (e.customType === "team-state" && e.data && typeof e.data === "object") {
 			const prevModel = state.roleModel;
@@ -1358,7 +1378,7 @@ export function stateFromEntries(
 			const prevModel = state.roleModel;
 			const prevThinking = state.roleThinking;
 			const delta = e.data as TeamStateDelta;
-			state = applyStateDelta(state, delta, cfg);
+			state = applyStateDeltaInternal(state, delta, cfg, true);
 			trackRoleConfigChanges(prevModel, prevThinking, entryMs);
 			const topUnavail = delta.top?.unavailable;
 			if (topUnavail && typeof topUnavail === "object") {
@@ -2742,18 +2762,18 @@ export function detectSubagentTaskAssignment(entries: any[], parentSessionFileHi
 				let header: Record<string, unknown> | undefined;
 				const records = new Map<string, IndexedScopeLease>(), latest = new Map<string, string>();
 				let hasV2 = false;
-				streamPersistenceEntries(discoveredParentFile, new Set(["team-child-lease", LEASE_REF_TYPE, STATE_REF_TYPE, RUN_REF_TYPE]), entry => {
-					if (isPersistenceEntry(entry)) { strict = true; hasV2 = true; knownV2ScopeParents.add(discoveredParentFile!); }
-					if (entry.customType === STATE_REF_TYPE || entry.customType === RUN_REF_TYPE) return;
-					if (entry.customType === LEASE_REF_TYPE) header ??= readPersistenceSessionHeader(discoveredParentFile!);
-					const task = entry.customType === LEASE_REF_TYPE ? storeForParent().read(entry, { sessionId: String(header!.id), sessionFile: discoveredParentFile!, header: header! }) as WorkTask : entry.data as WorkTask;
+				streamPersistenceEntries(discoveredParentFile, new Set(["team-child-lease", LEASE_REF_TYPE, STATE_REF_TYPE, RUN_REF_TYPE, ...Object.values(LEGACY_REFERENCE_TYPES)]), entry => {
+					const archived = legacyPersistenceKind(entry) === "legacy-lease", reference = entry.customType === LEASE_REF_TYPE || archived;
+					if (isPersistenceEntry(entry)) { strict = true; hasV2 = true; knownV2ScopeParents.add(discoveredParentFile!); if (!reference) return; }
+					if (reference) header ??= readPersistenceSessionHeader(discoveredParentFile!);
+					const task = reference ? storeForParent().read(entry, { sessionId: String(header!.id), sessionFile: discoveredParentFile!, header: header! }) as WorkTask : entry.data as WorkTask;
 					if (!task?.id || !Array.isArray(task.writePaths) || (entry.customType === LEASE_REF_TYPE && !task.runId)) {
-						if (entry.customType === LEASE_REF_TYPE) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "invalid scope record");
+						if (reference) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "invalid scope record");
 						return;
 					}
-					if (entry.customType === LEASE_REF_TYPE && ((entry.data as any).entityKey !== persistenceKey(task.runId) || (entry.data as any).taskKey !== persistenceKey(task.id))) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "scope selector differs from its bound identity");
+					if (reference && ((entry.data as any).entityKey !== (archived ? legacyLeaseSelector(task) : persistenceKey(task.runId!)) || (entry.data as any).taskKey !== persistenceKey(task.id))) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "scope selector differs from its bound identity");
 					// Selectors become index keys ONLY after envelope + payload identity verification.
-					const runKey = task.runId ? persistenceKey(task.runId) : `legacy-scope:${persistenceKey(task.id)}`, record = { taskId: task.id, runId: task.runId, ...(entry.customType === LEASE_REF_TYPE ? { reference: entry } : { legacy: legacyScopeView(task) }) };
+					const runKey = task.runId ? persistenceKey(task.runId) : `legacy-scope:${persistenceKey(task.id)}`, record = { taskId: task.id, runId: task.runId, ...(reference ? { reference: entry } : { legacy: legacyScopeView(task) }) };
 					records.set(runKey, record); latest.set(task.id, runKey);
 				});
 				cached = { stamp, header, records, latest, hasV2 };
@@ -2767,8 +2787,14 @@ export function detectSubagentTaskAssignment(entries: any[], parentSessionFileHi
 			const task = selected.reference ? storeForParent().read(selected.reference, { sessionId: String(cached.header!.id), sessionFile: discoveredParentFile, header: cached.header! }) as WorkTask : selected.legacy!;
 			if (selected.reference) {
 				strict = true;
-				if (task.id !== scope.id || task.runId !== selected.runId || !childId) return { value: readonly(scope.id), strict };
-				if (task.sessionId ? task.sessionId !== childId : firstBirth?.id !== task.id || firstBirth?.runId !== task.runId || firstBirth?.persistenceVersion !== 2) return { value: readonly(scope.id), strict };
+				if (task.id !== scope.id || task.runId !== selected.runId) return { value: readonly(scope.id), strict };
+				const explicitV2Birth = scope.persistenceVersion !== undefined || scope.persistenceDirectory !== undefined
+					|| firstBirth?.persistenceVersion !== undefined || firstBirth?.persistenceDirectory !== undefined;
+				const boundRun = scope.runId ?? firstBirth?.runId;
+				if (explicitV2Birth && (typeof task.runId !== "string" || !task.runId || typeof boundRun !== "string" || !boundRun || boundRun !== task.runId)) return { value: readonly(scope.id), strict };
+				const archivedLegacyBirth = legacyPersistenceKind(selected.reference) === "legacy-lease" && !explicitV2Birth && scope.runId === undefined;
+				// Preserve old scope-only birth semantics, but never downgrade a new explicit v2 birth.
+				if (!archivedLegacyBirth && (!childId || (task.sessionId ? task.sessionId !== childId : firstBirth?.id !== task.id || firstBirth?.runId !== task.runId || firstBirth?.persistenceVersion !== 2))) return { value: readonly(scope.id), strict };
 			}
 			const cp = isCpProfile || String(task.role).toLowerCase() === "cp", paths = cp ? [] : task.writePaths.filter((path: unknown): path is string => typeof path === "string");
 			return { value: { id: scope.id, writePaths: paths, isReadOnly: cp || task.declaredReadOnly === true || !paths.length || (typeof task.status === "string" && !["running", "uncertain"].includes(task.status)),
@@ -3466,7 +3492,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				delete roleThinkingUpdatedAt[role];
 			}
 		}
-		const hasSavedState = entries.some(e => e?.type === "custom" && (e.customType === STATE_TYPE || e.customType === STATE_DELTA_TYPE || e.customType === STATE_REF_TYPE));
+		const hasSavedState = entries.some(e => e?.type === "custom" && (e.customType === STATE_TYPE || e.customType === STATE_DELTA_TYPE || e.customType === STATE_REF_TYPE || ["legacy-state", "legacy-delta"].includes(legacyPersistenceKind(e) ?? "")));
 		if (hasSavedState && restored.reconciled && restored.preReconcile) {
 			const preState = { ...structuredClone(state), ...restored.preReconcile };
 			lastPersistedJson = JSON.stringify(preState);
@@ -3538,7 +3564,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				const task = entry.data as WorkTask;
 				if (task?.runId && task.id) { next.set(task.runId, projectChildLease(task)); pending.delete(persistenceKey(task.runId)); }
 			}
-			if (entry.customType === LEASE_REF_TYPE) {
+			if (entry.customType === LEASE_REF_TYPE || legacyPersistenceKind(entry) === "legacy-lease") {
 				const key = (entry.data as any)?.entityKey;
 				if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "lease reference has no verified run selector");
 				pending.set(key, entry);
@@ -3546,9 +3572,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		}
 		// Hydrate only the latest record per run; never retain all historical lease bodies.
 		for (const [key, entry] of pending) {
-			const task = readPersistenceData(entry, ctx) as WorkTask;
-			if (!task?.runId || !task.id || persistenceKey(task.runId) !== key || persistenceKey(task.id) !== (entry.data as any).taskKey) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "lease identity differs from its selector");
-			next.set(task.runId, projectChildLease(task));
+			const task = readPersistenceData(entry, ctx) as WorkTask, archived = legacyPersistenceKind(entry) === "legacy-lease";
+			if (!task?.id || (!archived && !task.runId) || (archived ? legacyLeaseSelector(task) : persistenceKey(task.runId!)) !== key || persistenceKey(task.id) !== (entry.data as any).taskKey) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEASE", "lease identity differs from its selector");
+			// Historical scope-only records do not invent an authoritative external execution.
+			if (task.runId) next.set(task.runId, projectChildLease(task));
 		}
 		leases.clear(); for (const [key, task] of next) leases.set(key, task);
 	}
@@ -3565,6 +3592,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	}
 	function runFromEntry(entry: PersistenceEntry, ctx: any = ctxStore.current): RunRecord | undefined {
 		if (entry?.type !== "custom") return undefined;
+		if (legacyPersistenceKind(entry) === "legacy-run") entry = restoreLegacyPersistenceEntry(entry, readPersistenceData(entry, ctx));
 		const run = entry.customType === RUN_TYPE ? entry.data : entry.customType === RUN_REF_TYPE ? readPersistenceData(entry, ctx) : undefined;
 		return run && typeof (run as RunRecord).taskId === "string" ? run as RunRecord : undefined;
 	}

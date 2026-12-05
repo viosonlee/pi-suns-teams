@@ -28,7 +28,29 @@ const HASH_RE = /^[a-f0-9]{64}$/;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const UID = typeof process.getuid === "function" ? process.getuid() : undefined;
 
-export type PersistenceKind = "state" | "lease" | "run";
+export const LEGACY_REFERENCE_TYPES = {
+	"legacy-state": "team-state-legacy-ref", "legacy-delta": "team-state-delta-legacy-ref",
+	"legacy-lease": "team-child-lease-legacy-ref", "legacy-run": "team-run-legacy-ref",
+} as const;
+export const LEGACY_SOURCE_TYPES = {
+	"legacy-state": "team-state", "legacy-delta": "team-state-delta",
+	"legacy-lease": "team-child-lease", "legacy-run": "team-run",
+} as const;
+export type LegacyPersistenceKind = keyof typeof LEGACY_REFERENCE_TYPES;
+export type PersistenceKind = "state" | "lease" | "run" | LegacyPersistenceKind;
+const PERSISTENCE_KINDS = ["state", "lease", "run", ...Object.keys(LEGACY_REFERENCE_TYPES)];
+export function legacyPersistenceKind(entry: PersistenceEntry): LegacyPersistenceKind | undefined {
+	return (Object.keys(LEGACY_REFERENCE_TYPES) as LegacyPersistenceKind[]).find(kind => entry.type === "custom" && entry.customType === LEGACY_REFERENCE_TYPES[kind]);
+}
+/** Call only after the store verifies the reference/envelope. No synthesized snapshot or clocks. */
+export function restoreLegacyPersistenceEntry(entry: PersistenceEntry, payload: unknown): PersistenceEntry {
+	const kind = legacyPersistenceKind(entry);
+	if (!kind) throw new TeamPersistenceError("TEAM_PERSISTENCE_LEGACY", "not a typed legacy reference");
+	return { ...entry, customType: LEGACY_SOURCE_TYPES[kind], data: payload };
+}
+export function legacyLeaseSelector(task: { id: string; runId?: string }): string {
+	return persistenceKey(task.runId || `legacy-task:${task.id}`);
+}
 export interface PersistenceContext {
 	sessionId: string;
 	sessionFile: string;
@@ -152,9 +174,11 @@ export function streamPersistenceEntries(file: string, wanted: ReadonlySet<strin
 		if (current.isSymbolicLink() || directorySignature(before) !== directorySignature(after) || directorySignature(after) !== directorySignature(current) || after.size < before.size || (after.size === before.size && signature(after) !== signature(before))) fail("TEAM_PERSISTENCE_UNSTABLE", "streaming journal was replaced, truncated or rewritten");
 	} finally { closeSync(fd); }
 }
-export function persistenceType(kind: PersistenceKind): string { return kind === "state" ? STATE_REF_TYPE : kind === "lease" ? LEASE_REF_TYPE : RUN_REF_TYPE; }
+export function persistenceType(kind: PersistenceKind): string {
+	return kind === "state" ? STATE_REF_TYPE : kind === "lease" ? LEASE_REF_TYPE : kind === "run" ? RUN_REF_TYPE : LEGACY_REFERENCE_TYPES[kind];
+}
 export function isPersistenceEntry(entry: PersistenceEntry): boolean {
-	return entry.type === "custom" && [STATE_REF_TYPE, LEASE_REF_TYPE, RUN_REF_TYPE].includes(entry.customType ?? "");
+	return entry.type === "custom" && [STATE_REF_TYPE, LEASE_REF_TYPE, RUN_REF_TYPE, ...Object.values(LEGACY_REFERENCE_TYPES)].includes(entry.customType ?? "");
 }
 function plain(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === "object" && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
@@ -375,7 +399,7 @@ export class TeamSidecarStore {
 		} finally { parents.delete(value); }
 	}
 	prepare(kind: PersistenceKind, payload: unknown, rawContext: PersistenceContext, anchor: PersistenceAnchor, identity: PersistenceIdentity = {}): PersistenceReference {
-		if (!["state", "lease", "run"].includes(kind)) fail("TEAM_PERSISTENCE_KIND", "unsupported record kind");
+		if (!PERSISTENCE_KINDS.includes(kind)) fail("TEAM_PERSISTENCE_KIND", "unsupported record kind");
 		for (const id of [anchor.parentId, anchor.forkParentId]) if (id !== null) safeId(id, "anchor id");
 		if (Object.keys(identity).some(key => !["entityKey", "taskKey"].includes(key))) fail("TEAM_PERSISTENCE_IDENTITY", "unexpected identity field");
 		for (const key of [identity.entityKey, identity.taskKey]) if (key !== undefined) safeHash(key);
@@ -472,7 +496,7 @@ export class TeamSidecarStore {
 	}
 	read(entry: PersistenceEntry, rawCurrent: PersistenceContext): unknown {
 		const reference = entry.data;
-		if (!isPersistenceEntry(entry) || !plain(reference) || reference.v !== 2 || !["state", "lease", "run"].includes(String(reference.kind))) fail("TEAM_PERSISTENCE_REFERENCE", "invalid/unsupported reference");
+		if (!isPersistenceEntry(entry) || !plain(reference) || reference.v !== 2 || !PERSISTENCE_KINDS.includes(String(reference.kind))) fail("TEAM_PERSISTENCE_REFERENCE", "invalid/unsupported reference");
 		if (Object.keys(reference).some(key => !["v", "kind", "ownerSessionId", "anchorParentId", "checkpointId", "hash", "entityKey", "taskKey"].includes(key))
 			|| Buffer.byteLength(JSON.stringify(reference)) > PERSISTENCE_MAX_REFERENCE_BYTES) fail("TEAM_PERSISTENCE_REFERENCE", "unexpected or oversized reference metadata");
 		const ref = reference as unknown as PersistenceReference;
