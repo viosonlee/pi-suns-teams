@@ -22,6 +22,8 @@
   "enableArtifactReadyDep": true,
   "agentWaitTimeoutSeconds": 600,
   "autoGcChildSessions": true,
+  "autoRetireChildSessions": true,
+  "autoCloseChildRuntimes": true,
   "gcReviewerCooldownMinutes": 60,
   "gcWorkerCooldownMinutes": 1440,
   "estimate": {

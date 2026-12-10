@@ -21,6 +21,7 @@ EXTENSION_FILE="extensions/team.ts"
 CORE_FILES=(
   "team-ledger.ts"
   "team-persistence.ts"
+  "team-retirement.ts"
   "team-recovery.ts"
   "team-gc.ts"
   "team-worktree.ts"
@@ -34,6 +35,7 @@ CORE_FILES=(
 )
 ROLES=("cp" "booker" "bridges" "ayton" "cameron")
 SCRIPTS=("update.sh" "uninstall.sh")
+RETIREMENT_FILES=("package.json" "server.js" "bridge.js")
 
 GREEN='\033[0;32m'; BLUE='\033[0;34m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
 
@@ -77,6 +79,7 @@ else
   for r in "${ROLES[@]}"; do fetch "agents/${r}.md"; done
   for s in "${SCRIPTS[@]}"; do fetch "$s"; done
   fetch "config/team.default.json"
+  for f in "${RETIREMENT_FILES[@]}"; do fetch "pi-web-retirement/$f"; done
 fi
 
 VERSION="$(grep -o '"version": *"[^"]*"' "${SRC_ROOT}/package.json" | head -n1 | cut -d'"' -f4)"
@@ -118,6 +121,9 @@ install_file() {
 echo -e "📦 [3/5] 安装插件核心文件与 Agent 角色档案（$([ "${USE_SYMLINK}" = true ] && echo 符号链接 || echo 复制)模式）..."
 install_file "${SRC_ROOT}/${EXTENSION_FILE}" "${PI_AGENT_DIR}/${EXTENSION_FILE}"
 for f in "${CORE_FILES[@]}"; do install_file "${SRC_ROOT}/${f}" "${PI_AGENT_DIR}/${f}"; done
+mkdir -p "${PI_AGENT_DIR}/pi-teams-retirement"
+for f in "${RETIREMENT_FILES[@]}"; do install_file "${SRC_ROOT}/pi-web-retirement/${f}" "${PI_AGENT_DIR}/pi-teams-retirement/${f}"; done
+echo "   -> PI WEB 运行时回收/永久退役：pi install ${PI_AGENT_DIR}/pi-teams-retirement；启用插件后待安全窗口重启 sessiond（安装器不会重启）。"
 for r in "${ROLES[@]}"; do install_file "${SRC_ROOT}/agents/${r}.md" "${PI_AGENT_DIR}/agents/${r}.md"; done
 for s in "${SCRIPTS[@]}"; do install_file "${SRC_ROOT}/${s}" "${PI_AGENT_DIR}/pi-teams-${s}" 755; done
 install_file "${SRC_ROOT}/update.sh" "${PI_AGENT_DIR}/bin/pi-teams-update" 755

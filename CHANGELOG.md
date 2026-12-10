@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.4.2 — 子会话永久退役与 MCP 运行时回收
+
+- 新增可选 PI WEB server API v5 companion，使用 catalog v1 / session lifecycle v2 正式接口；不访问宿主私有路由，不按进程名杀进程。
+- `autoCloseChildRuntimes` 默认 true：父会话收到精确 run 的交付且宿主确认 idle 后卸载运行时，触发 MCP shutdown；保存的会话、报告与证据仍可恢复返工。
+- `autoRetireChildSessions` 默认 true：全部会话引用及关联审查链已关闭，且没有活跃租约、工具调用或固定保护时，短暂归档后永久删除；失败/待验收/可能重试的会话保留。
+- 退役阶段持久化并在真实 SDK 上执行 journal durability barrier；接受后抛错、删除中断及重载先核对宿主状态再恢复，不虚报完成。
+- 永久退役后阻止恢复/重新派发旧会话；清理完成结果缓存。每轮最多 8 个候选并轮转，避免固定会话阻塞其他回收。
+- `/team runtimes [--dry-run]`、`/team retire [--dry-run]` 提供人工检查与触发入口；companion 不可用时明确延后，避免磁盘 GC 绕过宿主关闭流程。
+- 安装器准备 companion 文件但不自动注册/重启 daemon；保留所有已有配置及 v1.4.1 恢复数据。
+- Hosted spawn 仍无法传入 `mcp: off`；本版实现交付后的运行时回收，不宣称按角色阻止 MCP 启动。
+- 基于 v1.4.1 集成，保留已发布的侧存储、去重租约、无损压缩/SDK 重开证明、Gate 与依赖安全门禁。
+
+验证：61/61 离线测试文件通过，含新增退役/中断恢复、固定与忙碌保护、运行时卸载后恢复、轮转回收契约；真实 SDK stdio MCP shutdown 已单独验证。未对运行中的用户会话执行自动维护或 daemon 重启。
+
 ## v1.4.1 — 有界持久化与无损会话恢复
 
 本版本针对长 Team 任务反复向会话 JSONL 追加完整租约/账本的膨胀问题，

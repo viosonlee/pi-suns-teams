@@ -39,6 +39,15 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
+### v1.4.2 — 子会话永久退役与 MCP 运行时回收
+
+- 已交付、父会话已接收且确认 idle 的子会话自动卸载运行时及 MCP，保存的会话仍可恢复返工。
+- 已验收关闭、取消或替代且不再复用的 hosted 子会话，经过所有权、固定状态、执行租约和审查链检查后永久删除；正常成功不保留归档副本。
+- `/team runtimes [--dry-run]` 与 `/team retire [--dry-run]` 支持检查、手动触发和中断恢复。
+- 保留 v1.4.1 的有界持久化、无损恢复与 v1.4.0 阶段审核。回收需要启用可选服务端 companion；仅更新扩展不会自动重启 daemon。
+
+配置、安装与限制见 [CHILD_RETIREMENT.md](docs/CHILD_RETIREMENT.md)，完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+
 ### v1.4.0 — Williams 总控、阶段审核与低噪声报告
 
 本版本合并预算与审核策略对齐、Phase Gate 与双态依赖两阶段改造。完整变更、升级注意事项及验证范围见 [CHANGELOG.md](CHANGELOG.md)。

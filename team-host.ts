@@ -108,6 +108,15 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 const stateOf = (options: HostedRunnerOptions) => options.state ?? defaultState;
 const keyOf = (id: string, options: HostedRunnerOptions) =>
 	JSON.stringify([options.parentSessionId ?? "", options.parentSessionFile ?? "", id]);
+/** Only after verified permanent deletion: release every cached attempt of this parent/child. */
+export function forgetHostedSubagent(sessionId: string, parentSessionId: string, state: HostedRunnerState = defaultState): number {
+	let removed = 0;
+	for (const key of state.attempts.keys()) {
+		const [parent, , child] = JSON.parse(key);
+		if (parent === parentSessionId && child === sessionId) { state.attempts.delete(key); removed++; }
+	}
+	return removed;
+}
 const running = (sessionId: string, error?: string): HostedLaunchResult =>
 	({ sessionId, status: "running", isError: !!error, ...(error ? { error } : {}) });
 

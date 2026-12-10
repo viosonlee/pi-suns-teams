@@ -1,6 +1,7 @@
 /** Real extension hooks + mocked tracked host tools. No model calls or host daemon changes. */
 import { strict as assert } from "node:assert";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { RETIREMENT_BRIDGE, RETIREMENT_ENTRY, type RetirementBridge } from "../team-retirement.ts";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -449,6 +450,94 @@ try {
   assert.equal(afterStart.message, undefined);
   assert.equal(h1.messages.filter(m => m.customType === "pi-web:subagent-notification").length, 0);
   await h1.emit("session_shutdown");
+ });
+ await test("closed hosted task automatically deletes via companion, preserves evidence, and stays retired after reload", async () => {
+  const h = harness(); await h.start();
+  const calls: string[] = []; let archived = false;
+  const bridge: RetirementBridge = {
+   version: 1,
+   async resolve(_cwd, sessionId) { return { projectId: "p", workspaceId: "w", sessionId }; },
+   async inspect(target) { const child = h.children.get(target.sessionId); return child ? { id: target.sessionId, pinned: false, archived, runtime: child.status === "working" ? "busy" : "idle" } : undefined; },
+   async archive() { calls.push("archive"); archived = true; },
+   async delete(target) { calls.push("delete"); const child = h.children.get(target.sessionId)!; rmSync(child.file); h.children.delete(target.sessionId); },
+  };
+  (globalThis as any)[RETIREMENT_BRIDGE] = bridge;
+  try {
+   await h.ledger({ action: "add", autoDispatch: false, tasks: [h.spec("W-retire", "ayton")] });
+   const started = await h.agent({ subagent_type: "ayton", prompt: "TEAM_TASK: W-retire\nVerify" });
+   const id = started.result.details.sessionId, child = h.children.get(id)!;
+   child.status = "idle"; child.text = "Verified fixture evidence for permanent retirement";
+   h.append(id, { role: "assistant", content: [{ type: "text", text: child.text }], stopReason: "stop" });
+   await h.result(id); assert.equal(h.task("W-retire").status, "reported"); assert.deepEqual(calls, [], "reported must remain reusable");
+   const accepted = await h.ledger({ action: "update", updates: [{ id: "W-retire", status: "done", evidence: ["Accepted fixture verification"], reason: "Parent verified evidence" }] });
+   assert.notEqual(accepted.isError, true, JSON.stringify(accepted)); assert.deepEqual(calls, ["archive", "delete"]);
+   assert.deepEqual(accepted.details.retirement.deleted, [id]); assert.equal(existsSync(child.file), false);
+   assert.ok(h.task("W-retire").evidence.some((e: string) => e.includes("Accepted fixture")));
+   assert.equal((await h.result(id)).details.status, "retired");
+   assert.deepEqual(h.entries.filter(e => e.customType === RETIREMENT_ENTRY).map(e => e.data.phase), ["prepared", "archived", "deleting", "deleted"]);
+   await h.emit("session_shutdown");
+   const reloaded = harness({ entries: h.entries, children: h.children, parentId: h.parentId, parentFile: h.parentFile });
+   await reloaded.emit("session_start");
+   const denied = await reloaded.agent({ subagent_type: "ayton", resume: id, prompt: "TEAM_TASK: W-retire\nResume" });
+   assert.equal(denied.isError, true); assert.equal((await reloaded.result(id)).details.status, "retired");
+   const requeue = await reloaded.ledger({ action: "update", updates: [{ id: "W-retire", status: "ready", evidence: ["new work"], reason: "Try reuse" }] });
+   assert.equal(requeue.isError, true); assert.match(requeue.content[0].text, /retired/);
+   await tick(); assert.deepEqual(calls, ["archive", "delete"]); await reloaded.emit("session_shutdown");
+  } finally { delete (globalThis as any)[RETIREMENT_BRIDGE]; }
+ });
+ await test("delivered child runtime closes with its MCPs while saved conversation remains resumable", async () => {
+  const h = harness(); await h.start(); let runtime: "idle" | "busy" | "not-hosted" = "busy"; const calls: string[] = [];
+  (globalThis as any)[RETIREMENT_BRIDGE] = {
+   version: 1,
+   async resolve(_cwd: string, sessionId: string) { return { projectId: "p", workspaceId: "w", sessionId }; },
+   async inspect(target: any) { return { id: target.sessionId, pinned: false, archived: false, runtime }; },
+   async archive() { throw new Error("Reported task must not be archived"); }, async delete() { throw new Error("Reported task must not be deleted"); },
+   async close() { calls.push("close+MCP-shutdown"); runtime = "not-hosted"; },
+  };
+  try {
+   await h.ledger({ action: "add", autoDispatch: false, tasks: [h.spec("W-runtime", "ayton")] });
+   const launched = await h.agent({ subagent_type: "ayton", prompt: "TEAM_TASK: W-runtime\nRun verification" }); const id = launched.result.details.sessionId;
+   await tick(); assert.deepEqual(calls, [], "running children never close");
+   const child = h.children.get(id)!; child.status = "idle"; child.text = "Verified evidence"; runtime = "idle";
+   h.append(id, { role: "assistant", content: [{ type: "text", text: child.text }], stopReason: "stop" });
+   await h.result(id); await tick(); assert.deepEqual(calls, ["close+MCP-shutdown"]);
+   assert.equal(existsSync(child.file), true); assert.equal(h.task("W-runtime").status, "reported");
+   await h.ledger({ action: "update", autoDispatch: false, updates: [{ id: "W-runtime", status: "ready", evidence: ["Rework authorized"], reason: "Additional verification" }] });
+   const resumed = await h.agent({ subagent_type: "ayton", resume: id, prompt: "TEAM_TASK: W-runtime\nAdditional verification" });
+   assert.equal(resumed.isError, false, JSON.stringify(resumed)); assert.ok(h.calls.some(call => call.name === "manage_subsession"));
+   await h.emit("session_shutdown");
+  } finally { delete (globalThis as any)[RETIREMENT_BRIDGE]; }
+ });
+ await test("idle daemon retries pinned deferred children and cannot be starved by an earlier batch", async () => {
+  const h = harness(); await h.start();
+  const children = Array.from({ length: 10 }, (_, i) => `fixture-retire-${i}`), calls: string[] = [];
+  for (const [index, id] of children.entries()) {
+   const file = join(root, "sessions", "host-fixture", `${id}.jsonl`); mkdirSync(join(root, "sessions", "host-fixture"), { recursive: true });
+   writeFileSync(file, [
+    { type: "session", version: 3, id, timestamp: new Date().toISOString(), cwd: h.ctx.cwd },
+    { type: "custom", id: "meta", parentId: null, customType: "pi-web.subsession.spawned", data: { spawnedBySessionId: h.parentId, spawnedSessionId: id } },
+   ].map(row => JSON.stringify(row)).join("\n") + "\n");
+   h.state().ledger.tasks.push({ ...h.spec(`W-retire-pin-${index}`, "ayton"), status: "done", evidence: ["Accepted verification"], sessionId: id, executionTransport: "hosted" });
+  }
+  const archived = new Set<string>(), deleted = new Set<string>();
+  (globalThis as any)[RETIREMENT_BRIDGE] = {
+   version: 1,
+   async resolve(_cwd: string, sessionId: string) { return { projectId: "p", workspaceId: "w", sessionId }; },
+   async inspect(target: any) { return deleted.has(target.sessionId) ? undefined : { id: target.sessionId, pinned: children.indexOf(target.sessionId) < 8, archived: archived.has(target.sessionId), runtime: "idle" }; },
+   async archive(target: any) { archived.add(target.sessionId); },
+   async delete(target: any) { deleted.add(target.sessionId); calls.push(target.sessionId); },
+  };
+  try {
+   // Restore the fixture through a new runtime, as a real persisted terminal board would be loaded.
+   h.entries.push({ type: "custom", customType: "team-state", data: structuredClone(h.state()) });
+   await h.emit("session_shutdown");
+   const reloaded = harness({ entries: h.entries, children: h.children, parentId: h.parentId, parentFile: h.parentFile });
+   await reloaded.emit("session_start");
+   await reloaded.emit("agent_before_settle", { outcome: "aborted" }); assert.deepEqual(calls, []);
+   await tick(); assert.deepEqual(calls, children.slice(8));
+   assert.ok(reloaded.state().ledger.tasks.filter((t: any) => t.id.startsWith("W-retire-pin-")).every((t: any) => t.status === "done"));
+   await reloaded.emit("session_shutdown");
+  } finally { delete (globalThis as any)[RETIREMENT_BRIDGE]; }
  });
  console.log(`\nTeam host hook tests passed: ${passed}`);
 } finally {

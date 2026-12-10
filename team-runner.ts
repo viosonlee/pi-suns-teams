@@ -885,6 +885,14 @@ export function isSubagentActive(sessionId: string): boolean {
 	return Boolean(child && !child.completed);
 }
 
+/** Release completed process/outcome references after verified session retirement, never a live process. */
+export function forgetCompletedSubagent(sessionId: string): boolean {
+	const child = activeChildren.get(sessionId);
+	if (!child?.completed) return false;
+	activeChildren.delete(sessionId);
+	return true;
+}
+
 export function listActiveSubagents(): Array<{ sessionId: string; role: string; taskId?: string; pid?: number; startedAt: number }> {
 	return [...activeChildren.values()]
 		.filter((child) => !child.completed)

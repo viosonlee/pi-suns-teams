@@ -19,8 +19,9 @@ if [ ! -d "${PI_AGENT_DIR}" ]; then
 fi
 
 echo -e "${YELLOW}🗑️  正在移除 pi-teams ...${NC}"
+echo "若已注册 pi-teams-retirement，请通过 Pi packages 移除 companion；本脚本保留其目录和恢复数据，不重启 daemon。"
 rm -f "${PI_AGENT_DIR}/extensions/team.ts"
-for f in team-ledger.ts team-persistence.ts team-recovery.ts team-gc.ts team-worktree.ts team-review.ts team-review-evidence.ts team-scope.ts team-runner.ts team-host.ts team-doctor.ts team-model-picker.ts; do
+for f in team-ledger.ts team-persistence.ts team-retirement.ts team-recovery.ts team-gc.ts team-worktree.ts team-review.ts team-review-evidence.ts team-scope.ts team-runner.ts team-host.ts team-doctor.ts team-model-picker.ts; do
   rm -f "${PI_AGENT_DIR}/${f}"
 done
 for r in cp booker bridges ayton cameron; do

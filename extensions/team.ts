@@ -31,6 +31,7 @@ import {
 	type WorkTask, type WorkLedger, type TaskDep, configureLedgerRuntime, dependencyId, dependencyIds, dependencyBlockers, hasArtifactReadyDependencies, readStaticTaskContract, refreshPhaseGates, gateReviewFingerprint, recordArtifactPublication, captureWorktreeCommitProof, reconcileSpeculativeInputs, reconcilePendingSettlements,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
+import { RETIREMENT_ENTRY, retirementBridge, retirementCandidates, retireChildSessions, type RetirementReceipt, type RetirementResult } from "../team-retirement.ts";
 import {
 	TeamSidecarStore, TeamPersistenceError, STATE_REF_TYPE, LEASE_REF_TYPE, RUN_REF_TYPE,
 	isPersistenceEntry, persistenceAnchor, persistenceKey, persistenceType, syncPersistenceJournal, normalizePersistenceContext,
@@ -72,6 +73,7 @@ import {
 	isSubagentActive,
 	stopSubagent,
 	awaitStopSubagent,
+	forgetCompletedSubagent,
 	PI_WEB_PARENT_LINK_TYPE,
 	readAgentProfile, restrictSpeculativeTools, nativeTransportCapabilities, type TransportCapabilities,
 	sanitizeModelOverride,
@@ -95,6 +97,7 @@ import {
 	getHostedSubagentResult, hostedTransportCapabilities,
 	isHostedSubagent,
 	hasHostedTerminalSnapshotOnDisk,
+	forgetHostedSubagent,
 	type HostedRunnerOptions,
 } from "../team-host.ts";
 
@@ -104,7 +107,7 @@ const TEAM_EXTENSION_PATH = (() => {
 })();
 
 export const DEFAULT_TARGET_CONCURRENCY = 20;
-export const PI_TEAMS_VERSION = "1.4.1";
+export const PI_TEAMS_VERSION = "1.4.2";
 export const PI_TEAMS_REPO_DEFAULT = "viosonlee/pi-suns-teams";
 
 /** Numeric dotted-version comparison (pre-release suffixes ignored). Returns >0 when a > b. */
@@ -232,6 +235,10 @@ export interface TeamConfig {
 	agentWaitTimeoutSeconds: number;
 	/** 自动将已终结且过冷静期的子会话归档移出 sessions/（移至 sessions-archive/，不硬删）。 */
 	autoGcChildSessions: boolean;
+	/** Permanently delete verified closed hosted children through the lifecycle companion. */
+	autoRetireChildSessions: boolean;
+	/** Unload delivered idle runtimes and MCPs, preserving saved transcripts for resume. */
+	autoCloseChildRuntimes: boolean;
 	/** 审查类子会话（W-rev-*）终结后的归档冷静期（分钟，默认 60）。 */
 	gcReviewerCooldownMinutes: number;
 	/** 开发/分析类子会话终结后的归档冷静期（分钟，默认 1440 = 24 小时）。 */
@@ -381,6 +388,8 @@ export function defaultConfig(): TeamConfig {
 		enableArtifactReadyDep: true,
 		agentWaitTimeoutSeconds: 600,
 		autoGcChildSessions: true,
+		autoRetireChildSessions: true,
+		autoCloseChildRuntimes: true,
 		gcReviewerCooldownMinutes: 60,
 		gcWorkerCooldownMinutes: 1440,
 		estimate: { inputTokens: 15000, outputTokens: 3000 },
@@ -713,6 +722,8 @@ export function mergeConfig(base: TeamConfig, raw: unknown): TeamConfig {
 	num("gcReviewerCooldownMinutes", 30);
 	num("gcWorkerCooldownMinutes", 30);
 	if (typeof src.autoGcChildSessions === "boolean") out.autoGcChildSessions = src.autoGcChildSessions;
+	if (typeof src.autoRetireChildSessions === "boolean") out.autoRetireChildSessions = src.autoRetireChildSessions;
+	if (typeof src.autoCloseChildRuntimes === "boolean") out.autoCloseChildRuntimes = src.autoCloseChildRuntimes;
 	if (typeof src.autoWorktreeOnConflict === "boolean") out.autoWorktreeOnConflict = src.autoWorktreeOnConflict;
 	if (typeof src.enableArtifactReadyDep === "boolean") out.enableArtifactReadyDep = src.enableArtifactReadyDep;
 	num("parentScoutQuota", 0);
@@ -4189,6 +4200,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		settleReclaimedReviews(now);
 		return readyTasks(board(), now).filter(task =>
 			task.role !== "parent"
+			&& !(task.sessionId && (retirementReceipts.has(task.sessionId) || closingChildRuntimes.has(task.sessionId)))
 			&& !worktreeTransportProblem(task)
 			&& !((task as any).nextRetryAt && (task as any).nextRetryAt > now)
 			&& !heldConflict(task)
@@ -4202,6 +4214,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const now = Date.now();
 		settleReclaimedReviews(now);
 		return dispatchBatch(board(), freeSlots(), task => {
+			if (task.sessionId && (retirementReceipts.has(task.sessionId) || closingChildRuntimes.has(task.sessionId))) return false;
 			if (worktreeTransportProblem(task)) return false;
 			if ((task as any).nextRetryAt && (task as any).nextRetryAt > now) return false;
 			return !heldConflict(task) && !decideCall({
@@ -4304,6 +4317,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		};
 
 		const resume = typeof params.resume === "string" && params.resume.trim() ? params.resume.trim() : undefined;
+		if ((resume && retirementReceipts.has(resume)) || (task?.sessionId && retirementReceipts.has(task.sessionId))) throw new Error("Child is retired or retiring; register a new task and launch a fresh child.");
 		const hosted = resume ? usesHostedTransport(resume) : hasHostTools();
 		const parsedTaskId = /^TEAM_TASK:\s*(W-[A-Za-z0-9_.-]+)/m.exec(prompt)?.[1];
 		const scopedTask = task ?? (parsedTaskId ? board().tasks.find(t => t.id === parsedTaskId) : undefined);
@@ -5134,7 +5148,9 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		if (daemonTimer || isSubagentSession || agentToolUnavailable || persistenceFailure) return;
 		if (ctx) captureToolLauncher(ctx);
 		daemonTimer = setInterval(async () => {
-			if (!state.enabled || isSubagentSession || isPumpActive || agentToolUnavailable) return;
+			if (!state.enabled || isSubagentSession || isPumpActive || agentToolUnavailable || persistenceFailure || persistNeedsRetry) return;
+			await runChildRuntimeCleanup(ctxStore.current);
+			await runChildRetirement(ctxStore.current);
 			// Scope-blocked writers must reach the pump's auto-worktree preflight too.
 			if (schedulableBatch().length === 0
 				&& !needsLifecycleReconciliation(board())
@@ -5158,6 +5174,105 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	const runtimeClosedAttempts = new Set<string>();
+	const closingChildRuntimes = new Set<string>();
+	let runtimeCleanupBusy = false;
+	let runtimeCleanupCursor = "";
+	async function runChildRuntimeCleanup(ctx: any, force = false, dryRun = false): Promise<{ closed: string[]; deferred: string[] } | null> {
+		const bridge = retirementBridge();
+		if (persistenceFailure || persistNeedsRetry || disposed || runtimeCleanupBusy || retirementBusy || !state.enabled || isSubagentSession || !parentSessionId || (!force && !cfg.autoCloseChildRuntimes)) return null;
+		const result = { closed: [] as string[], deferred: [] as string[] };
+		if (!bridge?.close) { if (force) result.deferred.push("PI WEB companion with session lifecycle v2 close is unavailable"); return result; }
+		runtimeCleanupBusy = true;
+		const signal = AbortSignal.any([retirementAbort.signal, AbortSignal.timeout(30_000)]);
+		const eligible = (id: string) => {
+			if (disposed || signal.aborted || id === parentSessionId) return false;
+			const refs = board().tasks.filter(task => task.sessionId === id);
+			if (!refs.length || refs.some(task => task.executionTransport !== "hosted" || task.status === "running" || task.status === "uncertain"
+				|| !task.runId || task.completedNotifiedRunId !== task.runId)) return false;
+			if ([...activeCalls.values()].some(call => call.sessionId === id)) return false;
+			return ![...leases.values()].some(lease => lease.sessionId === id && liveWork(lease.status) && !isLeaseSettledOnBoard(lease));
+		};
+		try {
+			const tasks = board().tasks.filter(task => task.sessionId && !runtimeClosedAttempts.has(`${task.sessionId}:${task.runId}`));
+			const offset = tasks.findIndex(task => task.sessionId === runtimeCleanupCursor) + 1;
+			let attempted = 0;
+			const seen = new Set<string>();
+			for (const task of [...tasks.slice(offset), ...tasks.slice(0, offset)]) {
+				const id = task.sessionId!;
+				if (seen.has(id) || !eligible(id)) continue;
+				seen.add(id); if (attempted++ >= 8) break;
+				if (!dryRun) runtimeCleanupCursor = id;
+				try {
+					if (!verifyHostedChildProvenance(id, parentSessionId, { sessionsDir: join(dir, "sessions") }).ok) continue;
+					const target = await bridge.resolve(ctx?.cwd || process.cwd(), id, signal);
+					if (!target || target.sessionId !== id) continue;
+					const snapshot = await bridge.inspect(target, signal);
+					if (!eligible(id) || !snapshot || snapshot.id !== id || snapshot.pinned !== false || snapshot.archived || snapshot.runtime !== "idle") continue;
+					if (dryRun) { result.closed.push(id); continue; }
+					closingChildRuntimes.add(id);
+					await bridge.close(target, signal);
+					const after = await bridge.inspect(target, signal);
+					if (!after || after.runtime !== "not-hosted") throw new Error("Runtime closure is unverified");
+					runtimeClosedAttempts.add(`${id}:${task.runId}`);
+					forgetRetiredChild(id); // Only ephemeral caches; saved reports/ledger/leases remain resumable.
+					result.closed.push(id);
+				} catch (err) { result.deferred.push(`${id}: ${err instanceof Error ? err.message : String(err)}`); }
+				finally { closingChildRuntimes.delete(id); }
+			}
+			return result;
+		} finally { runtimeCleanupBusy = false; }
+	}
+
+	const retirementReceipts = new Map<string, RetirementReceipt>();
+	let retirementBusy = false;
+	let retirementCursor = "";
+	const retirementAbort = new AbortController();
+	function forgetRetiredChild(id: string): void {
+		forgetHostedSubagent(id, parentSessionId);
+		forgetCompletedSubagent(id);
+		for (const key of hostedCompleted.keys()) if (key.startsWith(`${id}:`)) hostedCompleted.delete(key);
+		for (const keys of [hostedProbedStamps, syncConsumedCompletions]) {
+			for (const key of keys) if (key.startsWith(`${id}:`)) keys.delete(key);
+		}
+	}
+	async function runChildRetirement(ctx: any, force = false, dryRun = false): Promise<RetirementResult | null> {
+		if (persistenceFailure || persistNeedsRetry || disposed || retirementBusy || runtimeCleanupBusy || !state.enabled || isSubagentSession || !parentSessionId || (!force && !cfg.autoRetireChildSessions)) return null;
+		retirementBusy = true;
+		try {
+			const candidates = () => {
+				const protectedIds = new Set<string>();
+				for (const lease of leases.values()) if (lease.sessionId && liveWork(lease.status) && !isLeaseSettledOnBoard(lease)) protectedIds.add(lease.sessionId);
+				for (const call of activeCalls.values()) if (call.sessionId) protectedIds.add(call.sessionId);
+				if (disposed || retirementAbort.signal.aborted) return new Map<string, WorkTask[]>();
+				return retirementCandidates(board().tasks, protectedIds);
+			};
+			const orderedCandidates = () => {
+				const entries = [...candidates()];
+				const next = entries.findIndex(([id]) => id === retirementCursor) + 1;
+				return new Map([...entries.slice(next), ...entries.slice(0, next)]);
+			};
+			const result = await retireChildSessions({
+				parentSessionId, cwd: ctx?.cwd || process.cwd(), bridge: retirementBridge(), dryRun,
+				signal: AbortSignal.any([retirementAbort.signal, AbortSignal.timeout(30_000)]), candidates: orderedCandidates, receipts: retirementReceipts,
+				verify: id => verifyHostedChildProvenance(id, parentSessionId, { sessionsDir: join(dir, "sessions") }).ok,
+				record: receipt => {
+					persistenceLaunchBarrier(ctx);
+					pi.appendEntry(RETIREMENT_ENTRY, receipt);
+					const context = sdkPersistenceContext(ctx);
+					if (context) {
+						const entry = ctx.sessionManager.getEntry(ctx.sessionManager.getLeafId());
+						if (entry?.customType !== RETIREMENT_ENTRY || entry.data?.sessionId !== receipt.sessionId || entry.data?.phase !== receipt.phase) throw new Error("Retirement receipt was not committed");
+						syncPersistenceJournal(context.sessionFile, entry);
+					}
+				}, forget: forgetRetiredChild,
+			});
+			if (!dryRun && result.eligible.length) retirementCursor = result.eligible.at(-1)!;
+			return result;
+		} finally { retirementBusy = false; }
+	}
+
+
 	function runChildSessionGc(
 		force = false,
 		dryRun = false,
@@ -5177,6 +5292,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			}
 			for (const call of activeCalls.values()) {
 				if (call.sessionId) activeLeaseSessionIds.add(call.sessionId);
+			}
+			// Disk-only GC must not move managed files out from underneath host runtime retirement.
+			if (cfg.autoRetireChildSessions) for (const task of tasks) {
+				if (task.executionTransport === "hosted" && task.sessionId) activeLeaseSessionIds.add(task.sessionId);
 			}
 			const reviewerCooldownMs = opts.reviewerCooldownMs ?? ((cfg.gcReviewerCooldownMinutes || 60) * 60_000 || DEFAULT_REVIEWER_GC_COOLDOWN_MS);
 			const workerCooldownMs = opts.workerCooldownMs ?? ((cfg.gcWorkerCooldownMinutes || 1440) * 60_000 || DEFAULT_WORKER_GC_COOLDOWN_MS);
@@ -5744,6 +5863,14 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				if (typeof pi.setActiveTools === "function") pi.setActiveTools([]);
 			}
 		}
+		retirementReceipts.clear();
+		for (const entry of ctx.sessionManager.getEntries() as any[]) {
+			const r = entry?.data;
+			if (entry?.type === "custom" && entry.customType === RETIREMENT_ENTRY && r?.parentSessionId === parentSessionId
+				&& typeof r.sessionId === "string" && r.target?.sessionId === r.sessionId && typeof r.target.projectId === "string"
+				&& typeof r.target.workspaceId === "string" && ["prepared", "archived", "deleting", "deleted"].includes(r.phase)) retirementReceipts.set(r.sessionId, r);
+		}
+		for (const receipt of retirementReceipts.values()) if (receipt.phase === "deleted") forgetRetiredChild(receipt.sessionId);
 		runs = [];
 		const restoredMeta = restorePersistenceSafely(ctx);
 		if (!restoredMeta) return;
@@ -6133,6 +6260,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const prompt = typeof input.prompt === "string" ? input.prompt : "";
 		const resumeId = typeof input.resume === "string" && input.resume.trim() ? input.resume.trim() : undefined;
 		const resumeRole = resumeId ? leaseOwner(resumeId)?.role ?? [...leases.values()].reverse().find(t => t.sessionId === resumeId)?.role ?? [...board().tasks].reverse().find(t => t.sessionId === resumeId)?.role ?? sessionRuns().reverse().find(r => r.sessionId === resumeId)?.role : undefined;
+		if (resumeId && closingChildRuntimes.has(resumeId)) return { block: true, reason: `Child ${resumeId} is releasing its previous runtime; retry resume once lifecycle cleanup completes.` };
+		if (resumeId && retirementReceipts.has(resumeId)) return { block: true, reason: `Child ${resumeId} is retired or retiring. Finish /team retire recovery, then register a new task and launch a fresh child.` };
 		if (resumeId && !resumeRole) return { block: true, reason: `Unknown resume child ownership (resume=${resumeId}); only known parent-owned children can resume in an enabled team. Fix: omit "resume" to launch a fresh child, or check valid sessionIds via team_tasks action="list".` };
 		const preWorkId = /^[ \t]*TEAM_TASK:[ \t]*(W-[A-Za-z0-9_.-]+)/m.exec(prompt)?.[1];
 		const preWorkTask = preWorkId ? board().tasks.find(t => t.id === preWorkId) : undefined;
@@ -6555,6 +6684,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	// ── 目标循环：自动续跑与停止条件 ──
 	pi.on("agent_before_settle", async (event, ctx) => {
 		if (state.enabled && !isSubagentSession) {
+			await runChildRuntimeCleanup(ctx);
+			await runChildRetirement(ctx);
 			runChildSessionGc(false, false);
 			runWorktreeGc(ctx?.cwd || process.cwd(), false, false);
 		}
@@ -6798,6 +6929,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					for (const update of params.updates) {
 						if (!isObject(update)) throw new Error("Invalid update object.");
 						const target = candidate.tasks.find(t => t.id === update.id);
+						if (target?.sessionId && retirementReceipts.has(target.sessionId) && !terminalWork(update.status as never)) throw new Error(`${target.id}: child is retired or retiring; register a new task for follow-up work.`);
 						// Batch 1 §1.1: metadata-only settlement of a NON-live target (reported/failed/blocked/ready)
 						// into done/cancelled/superseded is never blocked by any lease holder (see skipLease below).
 						// Rework R2: skip the lease check ENTIRELY for metadata settlement of a non-live target —
@@ -6960,6 +7092,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						if (!isObject(raw)) throw new Error("Invalid amendment object.");
 						const target = candidate.tasks.find(t => t.id === raw.id);
 						if (!target) throw new Error(`amend: unknown task id ${String(raw.id)}.`);
+						if (raw.retryAsRework === true && target.sessionId && retirementReceipts.has(target.sessionId)) throw new Error(`${target.id}: child is retired or retiring; register a new task for rework.`);
 						// Scope-change conflict validation: the amended scope must not conflict with OTHER live
 						// tasks/leases (write-vs-write and strict-reader rules), excluding the task itself.
 						// Amended paths are relative to cwd by contract — resolve them exactly as registration does
@@ -7030,6 +7163,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					}
 					reconcileBacklog(); persist();
 				}
+				if (mutating) await runChildRuntimeCleanup(ctx);
+				const retirement = mutating ? await runChildRetirement(ctx) : null;
 				ensureSchedulerDaemon(ctx);
 				let autoDispatched: string[] = [];
 				let rolledBackToDraft: string[] = [];
@@ -7109,7 +7244,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 						lifecycle: lifecycleView,
 					}
 					: { ledger: structuredClone(curBoard), dispatchable: schedulableBatch().map(t => t.id), autoDispatched, draining: state.draining ?? null, lifecycle: lifecycleView };
-				return { content: [{ type: "text" as const, text: `${responseText}${pruneSummary}${extra}${decisionNote}` }], details: detailsPayload };
+				return { content: [{ type: "text" as const, text: `${responseText}${pruneSummary}${extra}${decisionNote}` }], details: { ...detailsPayload, ...(retirement ? { retirement } : {}) } };
 			} catch (error) {
 				return { content: [{ type: "text" as const, text: `team_tasks rejected; ledger unchanged: ${error instanceof Error ? error.message : String(error)}` }], isError: true, details: {} };
 			}
@@ -7297,6 +7432,10 @@ export default function teamExtension(pi: ExtensionAPI): void {
 			captureToolLauncher(ctx);
 			const params = (rawParams && typeof rawParams === "object" ? rawParams : {}) as Record<string, unknown>;
 			const sessionId = String(params.agent_id || "");
+			if (retirementReceipts.get(sessionId)?.phase === "deleted") return {
+				content: [{ type: "text" as const, text: `Child ${sessionId} was permanently retired. Accepted evidence remains in the ledger and report artifacts.` }],
+				details: { sessionId, status: "retired" },
+			};
 			const wait = params.wait === true;
 			const runnerOptions: NativeRunnerOptions = {
 				agentDir: dir,
@@ -7361,6 +7500,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		// in-flight work. Their session files are the durable record; the next instance (or a
 		// later session_start) picks completions up via the listener or recovery probes.
 		disposed = true;
+		retirementAbort.abort();
+		hostedCompleted.clear(); hostedProbedStamps.clear();
 		stopSchedulerDaemon();
 		unsubscribeNativeCompletion();
 	});
