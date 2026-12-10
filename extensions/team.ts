@@ -30,6 +30,9 @@ import {
 	type WorkTask, type WorkLedger, type TaskDep, configureLedgerRuntime, dependencyId, dependencyIds, dependencyBlockers, hasArtifactReadyDependencies, readStaticTaskContract, refreshPhaseGates, gateReviewFingerprint, recordArtifactPublication, captureWorktreeCommitProof, reconcileSpeculativeInputs, reconcilePendingSettlements,
 } from "../team-ledger.ts";
 import { parseReviewReport } from "../team-review.ts";
+import { installMonitorCollector } from "../team-monitor-hooks.ts";
+import { buildMonitorRow, readMonitorSnapshot, removeMonitorSnapshot } from "../team-monitor.ts";
+import { createAgentMonitorUI } from "../team-monitor-ui.ts";
 import { RETIREMENT_ENTRY, retirementBridge, retirementCandidates, retireChildSessions, type RetirementReceipt, type RetirementResult } from "../team-retirement.ts";
 import {
 	TeamSidecarStore, TeamPersistenceError, STATE_REF_TYPE, LEASE_REF_TYPE, RUN_REF_TYPE,
@@ -73,6 +76,7 @@ import {
 	stopSubagent,
 	awaitStopSubagent,
 	forgetCompletedSubagent,
+	monitorNativeRuntimes,
 	PI_WEB_PARENT_LINK_TYPE,
 	readAgentProfile, restrictSpeculativeTools, nativeTransportCapabilities, type TransportCapabilities,
 	sanitizeModelOverride,
@@ -3041,6 +3045,7 @@ const STATUS_KEY = "team";
 
 export default function teamExtension(pi: ExtensionAPI): void {
 	const dir = agentDir();
+	installMonitorCollector(pi, dir);
 	const cfgFile = join(dir, "team.json");
 	const modelsFile = join(dir, "models.json");
 	const markerFile = join(dir, "team-pending.json");
@@ -5231,6 +5236,11 @@ export default function teamExtension(pi: ExtensionAPI): void {
 	let retirementCursor = "";
 	const retirementAbort = new AbortController();
 	function forgetRetiredChild(id: string): void {
+		if (retirementReceipts.get(id)?.phase === "deleted") {
+			for (const task of state.ledger?.tasks ?? []) if (task.sessionId === id && task.runId) {
+				removeMonitorSnapshot(dir, { parentId: parentSessionId, sessionId: id, runId: task.runId });
+			}
+		}
 		forgetHostedSubagent(id, parentSessionId);
 		forgetCompletedSubagent(id);
 		for (const key of hostedCompleted.keys()) if (key.startsWith(`${id}:`)) hostedCompleted.delete(key);
@@ -7516,8 +7526,19 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		unsubscribeNativeCompletion();
 	});
 
+	const agentMonitorUI = createAgentMonitorUI(() => {
+		const runtime = new Map(monitorNativeRuntimes(parentSessionId).map(item => [item.sessionId, item]));
+		const tasks = [...(state.ledger?.tasks ?? [])].sort((a, b) => Number(!terminalWork(b.status)) - Number(!terminalWork(a.status)));
+		return tasks.filter(task => task.sessionId).slice(0, 100).map(task => {
+			const snapshot = task.runId ? readMonitorSnapshot(dir, { parentId: parentSessionId, sessionId: task.sessionId!, runId: task.runId }) : undefined;
+			return buildMonitorRow(task, snapshot, sanitizeModelOverride(state.roleModel?.[task.role as Role]) || sanitizeModelOverride(cfg.roles[task.role as Role]?.model), runtime.get(task.sessionId!), Date.now(), retirementReceipts.get(task.sessionId!)?.phase === "deleted");
+		}).sort((a, b) => Number(!["normal", "unknown"].includes(b.health)) - Number(!["normal", "unknown"].includes(a.health)));
+
+	});
+	pi.on("session_shutdown", (_event, ctx) => { agentMonitorUI.stop(ctx); });
+
 	pi.registerCommand("team", {
-		description: "五人多 Agent 工作流：on/off/model/tasks/status/reconcile/mode/goal/solo",
+		description: "五人多 Agent 工作流：on/off/model/tasks/agents/status/reconcile/mode/goal/solo",
 		getArgumentCompletions: (prefix: string) => {
 			const trimmed = prefix.trimStart();
 			if (trimmed.startsWith("model ") || trimmed.startsWith("models ")) {
@@ -7549,13 +7570,17 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				return null;
 			}
 
-			const items = ["help", "on", "off", "new", "status", "doctor", "doctor --fix", "check-update", "update", "model", "model list", "model help", "models", "fallback", "fallback cp", "fallback booker", "fallback bridges", "fallback ayton", "fallback cameron", "tasks", "tasks archive", "tasks move", "dispatch", "solo delegated", "solo allow", "reconcile", "unpause", "gc", "gc --all", "gc --worktrees", "prune-reviews", "log", "reset", "goal", "goal status", "goal edit", "goal clear", "goal resume", "goal stop", "drain", "resume", "mode economy", "mode strict", "budget", "limits"]
+			const items = ["agents", "agents --watch", "agents --watch off", "agents --json", "help", "on", "off", "new", "status", "doctor", "doctor --fix", "check-update", "update", "model", "model list", "model help", "models", "fallback", "fallback cp", "fallback booker", "fallback bridges", "fallback ayton", "fallback cameron", "tasks", "tasks archive", "tasks move", "dispatch", "solo delegated", "solo allow", "reconcile", "unpause", "gc", "gc --all", "gc --worktrees", "prune-reviews", "log", "reset", "goal", "goal status", "goal edit", "goal clear", "goal resume", "goal stop", "drain", "resume", "mode economy", "mode strict", "budget", "limits"]
 				.filter((v) => v.startsWith(prefix.trim()))
 				.map((v) => ({ value: v, label: v }));
 			return items.length > 0 ? items : null;
 		},
 		handler: async (args, ctx) => {
 			const cmdCtx = ctx as ExtensionCommandContext;
+			if (args.trim().split(/\s+/)[0] === "agents") {
+				if (isSubagentSession) { ctx.ui.notify("子会话不能打开父会话监控。", "info"); return; }
+				await agentMonitorUI.command(args.trim().split(/\s+/).slice(1), ctx); return;
+			}
 			captureToolLauncher(ctx);
 			if (persistenceFailure || persistenceWriteError) {
 				if (args.trim() === "reconcile" && restorePersistenceSafely(ctx)) { ctx.ui.notify("Persistence verified; original obligations and leases restored. Retry the pending operation.", "info"); return; }
@@ -7627,6 +7652,8 @@ export default function teamExtension(pi: ExtensionAPI): void {
 					"• /team model <角色> thinking <级别>  — 仅单独调整角色的思考级别",
 					"• /team model help      — 查看模型设置的专属详细说明",
 					"\n【任务与协作管理】",
+					"• /team agents          — 只读子代理监控：模型、活动与异常提示",
+					"• /team agents --watch [off] — 开启/关闭简洁监控条；--json 输出摘要",
 					"• /team tasks           — 查看任务账本队列（就绪/运行中/待验收）",
 					"• /team tasks move <ID> front|tail|before|after [目标ID] — 任务插队调整",
 					"• /team dispatch        — 手动触发一次调度派发",

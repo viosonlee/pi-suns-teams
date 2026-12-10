@@ -157,6 +157,8 @@ export interface ActiveChild {
 	tmpFiles: string[];
 	startedAt: number;
 	completed: boolean;
+	model?: string;
+	thinking?: string;
 	exitCode: number | null;
 	outcome?: ChildCompletion;
 	closePromise: Promise<ChildCompletion>;
@@ -756,6 +758,8 @@ export async function launchNativeSubagent(
 		logFile,
 		tmpFiles,
 		startedAt: Date.now(),
+		model: effectiveModel,
+		thinking: effectiveThinking,
 		completed: false,
 		exitCode: null,
 		closePromise,
@@ -891,6 +895,14 @@ export function forgetCompletedSubagent(sessionId: string): boolean {
 	if (!child?.completed) return false;
 	activeChildren.delete(sessionId);
 	return true;
+}
+
+/** Detached metadata only; observing never exposes a process object or changes execution. */
+export function monitorNativeRuntimes(parentSessionId: string) {
+	return [...activeChildren.values()].filter(child => child.parentSessionId === parentSessionId).map(child => ({
+		sessionId: child.sessionId, runId: child.runId, pid: child.pid, startedAt: child.startedAt,
+		completed: child.completed, exitCode: child.exitCode, model: child.model, thinking: child.thinking,
+	}));
 }
 
 export function listActiveSubagents(): Array<{ sessionId: string; role: string; taskId?: string; pid?: number; startedAt: number }> {
