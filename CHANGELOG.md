@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4.3 — 修复 companion 导致 Pi CLI 启动失败
+
+- retirement companion 显式声明 `pi.extensions: []`，防止 Pi CLI 将 server-only 目录当成普通扩展加载。保留 pi-web server 插件声明和生命周期实现。
+- 安装器会随更新覆盖修复后的包声明；无需移除 companion、修改用户包列表或重启正在运行的 daemon。
+- 新增包资源声明回归检查；另以真实 SDK 包解析器与真实 Pi CLI 启动验证。
+
 ## v1.4.2 — 子会话永久退役与 MCP 运行时回收
 
 - 新增可选 PI WEB server API v5 companion，使用 catalog v1 / session lifecycle v2 正式接口；不访问宿主私有路由，不按进程名杀进程。

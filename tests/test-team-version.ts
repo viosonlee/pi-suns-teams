@@ -20,4 +20,7 @@ for (const match of teamSrc.matchAll(/from\s+["']\.\.\/(team-[a-z0-9-]+\.ts)["']
 	assert.ok(installSrc.includes(`"${mod}"`), `install.sh CORE_FILES must include imported module ${mod}`);
 	assert.ok(uninstallSrc.includes(mod), `uninstall.sh must clean up imported module ${mod}`);
 }
-console.log("Version & manifest tests passed: 5");
+const companion = JSON.parse(readFileSync(join(root, "pi-web-retirement", "package.json"), "utf8"));
+assert.deepEqual(companion.pi?.extensions, [], "server-only companion must suppress CLI directory fallback");
+assert.equal(companion.piWeb.plugins[0].serverModule, "./server.js", "host plugin discovery remains available");
+console.log("Version & manifest tests passed: 7");

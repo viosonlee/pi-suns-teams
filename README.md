@@ -39,6 +39,11 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
+### v1.4.3 — companion CLI 启动修复
+
+修复安装 retirement companion 后运行 `pi` 报 `Cannot find module .../pi-teams-retirement`。
+服务端包显式声明不提供 CLI 扩展，pi-web 插件入口保留；更新无需移除 companion 或重启当前 daemon。
+
 ### v1.4.2 — 子会话永久退役与 MCP 运行时回收
 
 - 已交付、父会话已接收且确认 idle 的子会话自动卸载运行时及 MCP，保存的会话仍可恢复返工。
