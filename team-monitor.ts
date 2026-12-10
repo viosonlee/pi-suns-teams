@@ -57,7 +57,7 @@ export function writeMonitorSnapshot(agentDir: string, snapshot: MonitorSnapshot
  } finally { if (created) try { unlinkSync(tmp); } catch {} }
 }
 function validSnapshot(value: any, expected: MonitorIdentity): value is MonitorSnapshot {
- const time = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+ const time = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 8.64e15;
  return value?.v === 1 && value.parentId === expected.parentId && value.sessionId === expected.sessionId && value.runId === expected.runId
   && safeId(value.generation) && Number.isSafeInteger(value.sequence) && value.sequence >= 0
   && time(value.sampledAt) && time(value.activityAt) && time(value.startedAt)

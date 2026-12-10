@@ -22,7 +22,7 @@ try{
  writeFileSync(join(root,'models.json'),JSON.stringify({providers:{'monitor-fixture':{baseUrl:`http://127.0.0.1:${address.port}/v1`,api:'openai-completions',apiKey:'fixture-no-secret',models:[{id:'fixture-model',reasoning:false,input:['text'],contextWindow:32000,maxTokens:1000}]}}}));
  const parentId='native-monitor-parent',runId='native-monitor-run';
  const result=await launchNativeSubagent({subagent_type:'bridges',prompt:'TEAM_TASK: W-monitor\nReturn a short report.',run_in_background:false,model:'monitor-fixture/fixture-model',thinking:'off',run_id:runId,scope:{id:'W-monitor',writePaths:[],isReadOnly:true,runId}},
- {agentDir:root,cwd:root,parentSessionId:parentId,teamExtensionPath:resolve(import.meta.dirname,'../extensions/team.ts'),getModelOverride:()=>undefined});
+ {agentDir:root,cwd:root,parentSessionId:parentId,teamExtensionPath:resolve(process.argv[2] ?? resolve(import.meta.dirname,'../extensions/team.ts')),getModelOverride:()=>undefined});
  assert.equal(result.status,'completed',JSON.stringify(result));
  const snapshot=readMonitorSnapshot(root,{parentId,sessionId:result.sessionId,runId});
  assert.ok(snapshot,'real child telemetry must exist');assert.equal(snapshot.selectedModel,'monitor-fixture/fixture-model');assert.equal(snapshot.responseModel,'monitor-fixture/fixture-model');assert.equal(snapshot.phase,'shutdown');

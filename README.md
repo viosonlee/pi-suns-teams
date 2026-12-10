@@ -42,6 +42,13 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
+### TUI 子代理只读监控（尚未随已发布版本提供）
+
+`/team agents` 提供只读列表与详情，显示所选/响应模型、最近工具活动、重复操作与等待提示；
+`/team agents --watch` 开启简洁监控条，`--watch off` 关闭，`--json` 输出有界摘要。
+采样独立于会话 JSONL，不派发任务或更改任务状态。使用与验证边界见 [TUI_AGENT_MONITOR.md](docs/TUI_AGENT_MONITOR.md)。
+
+
 ### v1.4.5 — 関連タスク単位の Phase Gate 審査
 
 関連する実装・統合・QA 前提タスクは、共通 feature/interface/acceptance loop ごとに一つの Phase Gate でレビューする。独立グループは別々に進み、完了したグループからレビューする。共通 request ID やファイル数だけではグループ化しない。単独の高リスク作業は個別 reviewer を使う。

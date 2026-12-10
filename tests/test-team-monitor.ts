@@ -21,6 +21,7 @@ try {
   chmodSync(file, 0o644); assert.equal(readMonitorSnapshot(root, identity), undefined); chmodSync(file, 0o600);
   writeFileSync(file, "x".repeat(MONITOR_MAX_BYTES + 1)); assert.equal(readMonitorSnapshot(root, identity), undefined);
   writeFileSync(file, JSON.stringify({ ...c.sample(), pendingTools: -1 })); assert.equal(readMonitorSnapshot(root, identity), undefined);
+  writeFileSync(file, JSON.stringify({ ...c.sample(), sampledAt: 1e100 })); assert.equal(readMonitorSnapshot(root, identity), undefined);
   rmSync(file); const sentinel = join(root, "sentinel"); writeFileSync(sentinel, "untouched"); symlinkSync(sentinel, file);
   assert.equal(readMonitorSnapshot(root, identity), undefined); writeMonitorSnapshot(root, c.sample()); assert.equal(readFileSync(sentinel, "utf8"), "untouched");
   assert.throws(() => writeMonitorSnapshot(root, { ...c.sample(), parentId: "../foreign" }));
@@ -35,6 +36,13 @@ try {
   c.startTool("noop", "edit", { path: file }, root); c.finishTool("noop", { content: "ok" }, false); assert.equal(c.snapshot.repeatCount, 3);
   c.startTool("failed", "edit", { path: file }, root); c.finishTool("failed", { content: "error" }, true); assert.equal(c.snapshot.repeatCount, 3);
   c.startTool("real", "edit", { path: file }, root); writeFileSync(file, "after"); c.finishTool("real", { content: "ok" }, false); assert.equal(c.snapshot.repeatCount, 0);
+ });
+ test("repeat windows expire and different tools cannot be combined into a false loop", () => {
+  const c = new MonitorCollector(identity);
+  for (const [i, tool] of ["read", "grep", "ls"].entries()) { c.startTool(String(i), tool, { path: "same" }, root); c.finishTool(String(i), { content: "same" }, true); }
+  assert.ok(c.snapshot.repeatCount < 3); assert.equal(c.snapshot.failureCount, 3);
+  for (let i = 0; i < 13; i++) { c.startTool(`new${i}`, "read", { path: `different-${i}` }, root); c.finishTool(`new${i}`, { content: String(i) }, false); }
+  assert.equal(c.snapshot.repeatCount, 1); assert.equal(c.snapshot.failureCount, 0);
  });
  test("large results and large array tails cannot yield false same-result diagnosis", () => {
   const c = new MonitorCollector(identity, 10000);
