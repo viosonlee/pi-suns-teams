@@ -160,15 +160,15 @@ try {
   await result(restored,'returned','child-a');assert.notEqual((await dispatch(restored,'W-c')).block,true);
  });
  await test('authenticated completion creates exactly one reviewer and holds the scope, while foreign or old-attempt notifications cannot release it',async()=>{
-  const h=harness();await h.start();const q=await request(h);await h.ledger({action:'add',tasks:[spec(q,'W-a'),spec(q,'W-b'),spec(q,'W-c',{writePaths:['src/W-a']})]});const a='33333333-3333-7333-8333-333333333333',b='44444444-4444-7444-8444-444444444444';
+  const h=harness();await h.start();const q=await request(h);await h.ledger({action:'add',tasks:[spec(q,'W-a',{riskTier:'high'}),spec(q,'W-b'),spec(q,'W-c',{writePaths:['src/W-a']})]});const a='33333333-3333-7333-8333-333333333333',b='44444444-4444-7444-8444-444444444444';
   await dispatch(h,'W-a');await result(h,'W-a',a,'running');await dispatch(h,'W-b');await result(h,'W-b',b,'running');
   const stamp=new Date(Date.now()+100).toISOString();completedChild(a,stamp,'foreign-parent');
   h.entries().push({type:'custom_message',id:'notice-a',customType:'pi-web:subagent-notification',timestamp:stamp,details:{sessionId:a,status:'completed'},content:'host notification'});
   await h.emit('context',{messages:[]});assert.equal((await dispatch(h,'W-c')).block,true);
   completedChild(a,'2020-01-01T00:00:00.000Z');await h.emit('context',{messages:[]});assert.equal(h.state().ledger.tasks[0].status,'running');
   completedChild(a,stamp);await h.emit('context',{messages:[]});
-  // A reported task must never be left unreviewed: the probe auto-creates exactly one reviewer and
-  // the reviewed deliverable keeps its write scope until that review resolves.
+  // A high-risk reported task must enter independent review exactly once and keep its write scope
+  // until that review resolves.
   const revs=()=>h.state().ledger.tasks.filter((t:any)=>t.id==='W-rev-a'&&t.status!=='superseded').length;
   assert.equal(h.state().ledger.tasks[0].status,'reviewing');assert.equal(revs(),1);
   const count=h.entries().filter((e:any)=>e.customType==='team-child-lease').length;

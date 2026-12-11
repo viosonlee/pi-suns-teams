@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.4.4 — Quick Path と Full Teams の二経路化
+
+- 小さく明確で低リスクな作業は、親セッションが直接処理するか Booker 一人に委任できる。scout、完全な Q/W グラフ、CP 子セッション、各ラウンドの `team_goal` を必須にしない。
+- Booker と Bridges の低リスク作業は既定で独立 CP レビューを省略する。成果物は `reported` に保ち、証拠確認後に親セッションが受け入れる。
+- `riskTier: "high"` と `crossModule: true` は免除や決定的自動受け入れより優先し、独立レビューを要求する。Full Teams では Phase Gate に実装スライスを束ね、統合結果を CP が一度レビューする。
+- `workflowMode`、`riskTier`、`crossModule`、`routingReason` を任意の台帳メタデータとして追加した。既存台帳でフィールドが欠けていても読み込みできる。
+- `reviewTier: "advisory"` の非ブロッキング動作、明示的な `llm` / `reviewerRole` の要求、既存レビュー義務、決定的受け入れの証拠条件を維持する。
+
+検証: `npm test` と `git diff --check`。
+
 ## v1.4.3 — 修复 companion 导致 Pi CLI 启动失败
 
 - retirement companion 显式声明 `pi.extensions: []`，防止 Pi CLI 将 server-only 目录当成普通扩展加载。保留 pi-web server 插件声明和生命周期实现。

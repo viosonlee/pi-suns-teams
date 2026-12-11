@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	newLedger, addRequest, addTasks, autoAcceptTask, isReviewExempt, isDeterministic, isMachineAssertion as isMachineAssertionCrit,
+	newLedger, addRequest, addTasks, amendTask, autoAcceptTask, isReviewExempt, isDeterministic, isMachineAssertion as isMachineAssertionCrit,
 	createReviewerTask, deliveryVersionOf, readyTasks, updateTask, recordReview, ledgerPrompt,
 	type WorkTask,
 } from "../team-ledger.ts";
@@ -99,12 +99,36 @@ try {
 		assert.equal(waived.board.tasks.length, 2, "no reviewer spawned for reviewTier none + autoAccept false");
 	});
 
-	test("product-writer default CP review (booker, bridges) vs explicit none for small read/write work", () => {
+	test("tiered workflow defaults writer roles to quick review exemption while high risk overrides waivers", () => {
+		for (const role of ["booker", "bridges"]) {
+			const low = setup(role, { workflowMode: "quick", riskTier: "low", crossModule: false } as any);
+			assert.equal(isReviewExempt(low.task), true);
+			assert.equal(accept(low), false, "quick exemption still requires parent acceptance");
+			assert.equal(low.task.status, "reported");
+			for (const fields of [{ riskTier: "high" }, { crossModule: true }, { riskTier: "high", reviewTier: "none" }, { crossModule: true, reviewTier: "deterministic", autoAccept: true }]) {
+				const high = setup(role, fields as any);
+				assert.equal(isReviewExempt(high.task), false, JSON.stringify(fields));
+				assert.equal(isDeterministic(high.task), false, JSON.stringify(fields));
+				assert.equal(createReviewerTask(high.board, high.task).role, "cp");
+			}
+		}
+	});
+
+	test("risk metadata amendments preserve the selected route", () => {
+		const f = setup("booker");
+		amendTask(f.board, { id: f.task.id, riskTier: "high", workflowMode: "team", routingReason: "security-sensitive change", reason: "risk discovered", evidence: ["src/auth.ts:42"] } as any);
+		assert.equal((f.task as any).riskTier, "high");
+		assert.equal((f.task as any).workflowMode, "team");
+		assert.equal(isReviewExempt(f.task), false);
+	});
+
+	test("product-writer low-risk default skips CP review; explicit none remains equivalent", () => {
 		for (const role of ["booker", "bridges"]) {
 			const defaultTask = setup(role);
-			assert.equal(isReviewExempt(defaultTask.task), false);
+			assert.equal(isReviewExempt(defaultTask.task), true);
 			assert.equal(accept(defaultTask), false);
-			assert.equal(createReviewerTask(defaultTask.board, defaultTask.task).role, "cp");
+			assert.equal(defaultTask.board.tasks.length, 2, "no reviewer is created on the quick path");
+			assert.equal(defaultTask.task.status, "reported", "the parent still accepts semantic delivery");
 			for (const writePaths of [[], [artifact]]) {
 				const waived = setup(role, { reviewTier: "none", writePaths });
 				assert.equal(waived.task.autoAccept, undefined, "none needs no extra flag");
@@ -115,6 +139,14 @@ try {
 				assert.ok(readyTasks(waived.board).includes(waived.successor));
 			}
 		}
+	});
+
+	test("advisory remains non-gating even when risk metadata is high", () => {
+		const f = setup("booker", { riskTier: "high", reviewTier: "advisory" } as any);
+		assert.equal(isReviewExempt(f.task), false);
+		assert.equal(isDeterministic(f.task), false);
+		assert.equal(createReviewerTask(f.board, f.task).reviewAdvisory, true);
+		assert.equal(f.task.status, "reported");
 	});
 
 	test("deterministic ALL-assertions gate is the only automatic route", () => {
@@ -269,8 +301,12 @@ try {
 			assert.match(policy, /ALL[^.]*objective assertions/);
 			assert.doesNotMatch(policy, /every non-deterministic code\/implementation deliverable is reviewed/);
 		}
+		const policy = buildPolicy("standard", defaultConfig());
+		assert.match(policy, /QUICK PATH.*one Booker.*without scout, full Q\/W graph, CP child, or per-round team_goal/i);
+		assert.match(policy, /FULL TEAMS.*high-risk, cross-module/i);
+		assert.match(policy, /one integrated CP review/i);
 		const contract = buildTaskContract(f.task.id, f.task);
-		assert.match(contract, /exempt delivery stays reported and Head Coach Williams accepts it/i);
+		assert.match(contract, /Exempt semantic deliveries stay reported for parent acceptance with evidence/i);
 		assert.match(contract, /WORKTREE_NOT_USED/);
 		assert.doesNotMatch(contract, /git worktree remove/);
 	});
@@ -281,10 +317,13 @@ try {
 		for (const crit of ["tests passed 10", "tests: 10", "tests 10", "test: 10"]) assert.equal(isMachineAssertionCrit(crit), false, crit);
 	});
 
-	test("invalid raw reviewTier or autoAccept inputs fail atomically", () => {
-		for (const fields of [{ reviewTier: "invalid" }, { reviewTier: null }, { reviewTier: ["none"] }, { autoAccept: "false" }, { autoAccept: null }]) {
+	test("invalid raw review and routing metadata fail atomically", () => {
+		for (const fields of [
+			{ reviewTier: "invalid" }, { reviewTier: null }, { reviewTier: ["none"] }, { autoAccept: "false" }, { autoAccept: null },
+			{ workflowMode: "medium" }, { riskTier: "critical" }, { riskTier: null }, { crossModule: "yes" }, { routingReason: 10 },
+		]) {
 			const f = setup(); const before = structuredClone(f.board);
-			assert.throws(() => addTasks(f.board, [{ id: "W-bad", title: "invalid", role: "booker", requestIds: [f.board.requests[0].id], dependsOn: [], readPaths: [], writePaths: [], acceptance: ["deliver"], ...fields }], cwd), /reviewTier|autoAccept/);
+			assert.throws(() => addTasks(f.board, [{ id: "W-bad", title: "invalid", role: "booker", requestIds: [f.board.requests[0].id], dependsOn: [], readPaths: [], writePaths: [], acceptance: ["deliver"], ...fields }], cwd), /reviewTier|autoAccept|workflowMode|riskTier|crossModule|routingReason/);
 			assert.deepEqual(f.board, before);
 		}
 	});

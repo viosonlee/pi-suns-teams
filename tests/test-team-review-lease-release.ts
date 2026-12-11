@@ -86,7 +86,7 @@ async function test(name: string, fn: () => Promise<void>) {
 
 const spec = (requestId: string, id: string) => ({
 	id, title: `${id} deliverable`, role: 'bridges', requestIds: [requestId], dependsOn: [],
-	readPaths: [], writePaths: [WRITE_SCOPE], acceptance: ['deliverable verified by an independent reviewer'],
+	readPaths: [], writePaths: [WRITE_SCOPE], riskTier: 'high', acceptance: ['deliverable verified by an independent reviewer'],
 });
 
 const dispatch = (h: any, workId: string, role: string, call = workId) =>

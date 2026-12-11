@@ -12,16 +12,18 @@
    - Subagents run as isolated child sessions and CANNOT invoke subagents or spawn recursive children.
 2. **Strict Separation of Concerns**:
    - Product code writers (`bridges` and `booker`) MUST NOT self-review; when independent review is required, assign `W-rev-*` to `cp`.
-   - Default review exemptions for `ayton` (QA/real-device verification) and `cameron` (Release/Ops/Docs) avoid unnecessary review overhead on routine verification/build/doc deliveries, never final Head Coach goal audit/request closure.
+   - `ayton`（QA・実機検証）と `cameron`（リリース・運用・文書）の通常作業は独立レビューを省略できる。ただし、最終的な証拠確認と親セッションによる受け入れは必要。
+   - 明確で低リスクかつ範囲の小さい作業は Quick Path を使う。親セッションが直接処理するか Booker 一人に委任し、scout、完全な Q/W グラフ、CP 子セッション、各ラウンドの `team_goal` を必須にしない。競合しない低リスク作業は並行実行できる。
+   - Booker と Bridges は低リスク作業では既定で独立 CP レビューを行わない。高リスクまたは複数モジュールにまたがる作業は Full Teams を使い、統合後に一度だけ CP がレビューする。明示されたユーザーのレビュー要求と既存のレビュー義務は維持する。
 
 ---
 
 ### 1.1 Head Coach Williams Operating Protocol
 
 1. **Tiered Entry Routing (Value Over Subtask Count)**:
-   - **Solo — do NOT enable Teams**: 1–2 known files, no architectural ambiguity, one deterministic verification command, completable in one turn. Leave Teams before solo implementation.
-   - **Light Delegation**: 2–5 files or one implementation plus one test/build task. Routine slices prefer `deterministic` + `autoAccept: true`; add one final CP review only when product risk warrants it.
-   - **Full Teams**: >=3 genuinely independent parallel slices, high-risk concurrency/protocol changes, or multi-stage build/deploy/hardware QA chains. Do not invent parallel work from file count.
+   - **Quick Path / Solo**: 範囲が明確で低リスクの小さな作業は、Teams を有効にせず親セッションで処理できる。委任する場合は Booker 一人を使い、scout やレビューの儀式を追加しない。通常の証拠確認と親の受け入れは維持する。
+   - **Light Delegation**: 小さな実装と必要なテスト・ビルドを分け、独立した作業だけ並行する。役割の数はファイル数だけで決めない。
+   - **Full Teams**: 高リスク、複数モジュール、高リスクの並行処理・プロトコル変更、複数段階のビルド・デプロイ・実機 QA に使う。台帳で作業を調整し、統合後に一度だけ CP が独立レビューする。
 2. **Anti-Drift Contract First**: Before registering a complex multi-task goal, Williams writes `.pi-team/TASK_CONTRACT.md` (<=40 lines): `Goal`, `Non-Goals`, `Core Invariants/Interfaces`, `Final Verification Commands`. This static anchor is bookkeeping, not product implementation; reference it in every worker brief and CP review.
 3. **Slice by Verification Loop, Not File Count**: Group tightly coupled interface+callers into ONE task, using write-conflict domains and a closed verification loop. Only materialize detailed tasks for the current and next wave. Do not mechanically split coupled files or blanket-lock `tests/`.
 4. **Prefer First-Class Phase Gates**: Before dispatch, register `kind: "gate"`, `role: "cp"`, `declaredReadOnly: true`, `gateTaskIds: [...]` and bind routine slices with `gateId`. Harness-verified `deterministic` + `autoAccept: true` (or explicit `none` plus Williams acceptance) releases routine slices; one independent Gate checks their integrated diff, all AC and invariants. Explicit `llm`/`reviewerRole` and existing holds remain blocking. External accepted dependencies on a slice wait for its Gate, and GOAL_COMPLETE cannot bypass a missing Gate PASS. Keep integration/regression/cleanup obligations.
@@ -45,15 +47,15 @@ Every subagent is bound to a pre-configured profile in `~/.pi/agent/agents/<role
   - Independently review integrated/high-risk diffs and required `W-rev-*` tasks. Diff-first: changed files and harness logs, then direct callers/invariants only. Only in-scope P0/P1 defects justify REWORK/ESCALATE; verified AC with no P0/P1 MUST PASS, with nits in ADVISORY. Missing evidence is INCOMPLETE. Williams arbitrates.
   - An optional one-shot architecture critique runs in a distinct session that MUST NOT be reused for code review. No broad repo roaming, routine scouting, or extra gates on routine QA/docs.
 
-### `booker` (Devin Booker — Senior Complexity Specialist)
+### `booker` (Devin Booker — Default Code Executor & Complexity Specialist)
 - **Permissions**: `read, bash, edit, write, grep, find, ls` (**FULL WRITE**).
-- **Primary Duties**: High-difficulty architecture, concurrency, state machines, protocols, cross-module refactoring, and tough unresolved root-cause fixes. **Do not route routine builds, deployments, or tests/real-device QA to Booker.**
-- **Authority**: Make bounded technical decisions within task/user scope. Escalate significant/global architecture, user-scope changes, and major arbitration to Williams; CP provides independent evidence-backed advice. Product code deliveries require independent `cp` review (`W-rev-*`) by default unless `reviewTier: "none"` is explicitly used for bounded analysis or trivial slices.
+- **Primary Duties**: 低リスクで範囲が明確なコード修正の既定担当。高度な設計、並行処理、状態機械、プロトコル、複数モジュール改修、難しい原因調査も担当する。通常のビルド、デプロイ、テスト、実機 QA は割り当てない。
+- **Authority**: 指定された範囲内で限定的な技術判断を行う。全体設計、ユーザー範囲の変更、重大な仲裁は Williams に相談する。低リスクの成果物は既定で独立 CP レビューを省略し、高リスク・複数モジュールの成果物または明示的なレビュー要求はレビューする。
 
 ### `bridges` (Mikal Bridges — Workhorse Dev & Scout)
 - **Permissions**: `read, bash, edit, write, grep, find, ls` (**FULL WRITE**).
 - **Primary Duties**: Execution-only standard feature development, routine bug fixes, routine code/log scouting (`declaredReadOnly: true`), serial branch integration, and unit test additions.
-- **Authority**: Follow specified choices and existing conventions; no autonomous product technical decisions. Escalate genuine tradeoffs or missing choices, not every routine read/write. Product code implementations require independent `cp` review by default; small non-decision edits or read-only scouting may use `reviewTier: "none"` (§4).
+- **Authority**: 指定された選択と既存規約に従い、通常の読み書きごとに確認を求めない。判断が必要なトレードオフだけ Williams に相談する。低リスク作業は既定で独立 CP レビューを省略し、高リスク・複数モジュールまたは明示的なレビュー要求はレビューする。
 
 ### `ayton` (Deandre Ayton — SDET & Physical-Device QA)
 - **Permissions**: `read, bash, edit, write, grep, find, ls` (writes **strictly scoped to test/artifact `writePaths`**, read-only `bwrap` sandbox when `writePaths: []`).
@@ -90,6 +92,10 @@ When registering tasks via `tools.team_tasks({ action: "add", tasks: [...] })`, 
   writePaths: string[];       // Files/folders the worker will modify; [] for read-only roles
   acceptance: string[];       // Concrete criteria with verifiable evidence
   reviewTier?: "deterministic" | "llm" | "none" | "advisory";
+  workflowMode?: "quick" | "team";
+  riskTier?: "low" | "high";
+  crossModule?: boolean;
+  routingReason?: string;
   autoAccept?: boolean;      // false requests review except explicit none; see §4
   reviewerRole?: string;     // explicit independent reviewer
   declaredReadOnly?: boolean; // read-only scouting, no reviewer unless explicitly requested
@@ -118,7 +124,8 @@ When registering tasks via `tools.team_tasks({ action: "add", tasks: [...] })`, 
 
 1. **Review Selection (v1.2.0)**:
    - `ayton` (QA / real-device verification) and `cameron` (Release / Ops / Docs) with `reviewTier` unset default to CP-review exemption so verification, packaging, deployment, and documentation settle fast without waiting on a `cp` child.
-   - Ungated `booker`/`bridges` retain default independent review. Valid `gateId` membership transfers routine slice semantics to one strict CP Gate; explicit `llm`/`reviewerRole` and existing reviewer obligations remain blocking. Fully machine-verifiable slices with `autoAccept: true` may self-settle; `none` waives per-slice review, not Gate/goal acceptance.
+   - `booker`/`bridges` は低リスク作業で既定の独立レビューを省略する。`riskTier: "high"` または `crossModule: true` は、`reviewTier: "none"` や `"deterministic"` が指定されても CP レビューを必要とする。Full Teams のスライスは一つの Phase Gate に結び、統合差分を一度だけレビューする。`reviewTier: "llm"`、`reviewerRole`、既存のレビュー義務は維持し、`advisory` は非ブロッキングとする。
+   - `workflowMode`、`riskTier`、`crossModule`、`routingReason` は任意の経路記録項目。未指定でも既存台帳を読み込める。親セッションが要求内容から経路を判断し、ユーザーも明示的に希望を指定できる。
    - Exemption changes routing only. The delivery stays `reported` and Head Coach accepts it with one `team_tasks update status="done"` after checking the evidence. Only explicit `deterministic` + objective assertions settles automatically; the ledger never infers `done` from report prose. Machine assertions are `file:`/`artifact:` (exists, non-empty) and `exit code 0`; test-count prose such as "15 passed" is NOT auto-verified and therefore routes to review.
    - `decideReviewPolicy()` is the single review-policy source for reception, auto-settlement and manual acceptance. `declaredReadOnly` and non-review CP briefs default to reported/no reviewer unless explicitly opted in.
    - `reviewTier: "llm"`, `autoAccept: false`, or `reviewerRole` explicitly requests review; explicit `none` beats `autoAccept: false` for spawn (but not an explicit reviewerRole). `advisory` creates independent feedback while the worker remains `reported`, never `reviewing`; it does not gate Williams acceptance or revive a terminal worker.

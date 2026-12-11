@@ -73,6 +73,11 @@ export interface WorkRequest {
 }
 export interface WorkTask {
 	id: string; title: string; requestIds: string[]; role: string;
+	/** Parent-selected routing metadata; absent on legacy ledger rows. */
+	workflowMode?: "quick" | "team";
+	riskTier?: "low" | "high";
+	crossModule?: boolean;
+	routingReason?: string;
 	dependsOn: TaskDep[]; readPaths: string[]; writePaths: string[]; acceptance: string[];
 	kind?: TaskKind; gateId?: string; gateTaskIds?: string[]; gateCheckCommand?: string;
 	/** Explicit link for a NEW targeted repair; terminal original slices are never reopened. */
@@ -1216,6 +1221,10 @@ function addTasksMutable(board: WorkLedger, values: unknown, cwd: string, option
 		const role = text(spec.role, "role");
 		if (spec.reviewTier !== undefined && (typeof spec.reviewTier !== "string" || !["deterministic", "llm", "none", "advisory"].includes(spec.reviewTier))) throw new Error(`${id}: reviewTier must be deterministic, llm, none or advisory.`);
 		if (spec.autoAccept !== undefined && typeof spec.autoAccept !== "boolean") throw new Error(`${id}: autoAccept must be a boolean.`);
+		if (spec.workflowMode !== undefined && !["quick", "team"].includes(String(spec.workflowMode))) throw new Error(`${id}: workflowMode must be quick or team.`);
+		if (spec.riskTier !== undefined && !["low", "high"].includes(String(spec.riskTier))) throw new Error(`${id}: riskTier must be low or high.`);
+		if (spec.crossModule !== undefined && typeof spec.crossModule !== "boolean") throw new Error(`${id}: crossModule must be a boolean.`);
+		if (spec.routingReason !== undefined && typeof spec.routingReason !== "string") throw new Error(`${id}: routingReason must be a string.`);
 		if (!["cp", "booker", "bridges", "ayton", "cameron", "parent"].includes(role)) throw new Error(`${id}: Unknown role "${role}". Valid roles: cp, booker, bridges, ayton, cameron, parent.`);
 		if (spec.artifactReadyReversible !== undefined && typeof spec.artifactReadyReversible !== "boolean") throw new Error(`${id}: artifactReadyReversible must be boolean.`);
 		if (spec.kind === "gate" && (role !== "cp" || id.startsWith("W-rev-") || spec.reviewerRole && spec.reviewerRole !== "cp")) throw new Error(`${id}: Gate must be a distinct cp task, not a W-rev alias.`);
@@ -1308,6 +1317,10 @@ function addTasksMutable(board: WorkLedger, values: unknown, cwd: string, option
 		const initialStatus = stage === "draft" ? "planned" : (spec.status === "queued" ? "queued" : "ready");
 		return { id, title, requestIds: strings(spec.requestIds, "requestIds", true), role,
 			dependsOn: parseDependencies(spec.dependsOn), readPaths, writePaths, acceptance,
+			...(spec.workflowMode !== undefined ? { workflowMode: spec.workflowMode as "quick" | "team" } : {}),
+			...(spec.riskTier !== undefined ? { riskTier: spec.riskTier as "low" | "high" } : {}),
+			...(spec.crossModule !== undefined ? { crossModule: spec.crossModule as boolean } : {}),
+			...(typeof spec.routingReason === "string" && spec.routingReason.trim() ? { routingReason: spec.routingReason.trim() } : {}),
 			...(deliverables.length ? { deliverables } : {}),
 			status: initialStatus as WorkStatus, evidence: [],
 			...(spec.kind ? { kind: spec.kind as TaskKind } : {}),
@@ -2336,7 +2349,7 @@ export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatc
 		]),
 		...(opts?.compact ? [] : [
 		"ROLE AUTHORITY: Head Coach Williams is the sole owner of user intent, global architecture/user-scope decisions, ledger planning, dispatch, major arbitration and final team_goal. CP is the independent read-only referee and may advise, never own a parallel plan. Booker is the senior executor and may make bounded local technical decisions within the assigned goal/scope. Bridges/Ayton/Cameron execute assigned work and report genuine tradeoffs to Williams. Ayton owns automated & physical-device testing (tests/artifacts only); Cameron owns build/packaging/deployment/docs (never product business logic). A review waiver never grants product decision authority.",
-		"REVIEW POLICY: Ayton (QA/real-device verification) and Cameron (Release/Ops/Docs) with unset reviewTier default review-exempt (delivery stays reported for fast parent acceptance, or uses deterministic+autoAccept:true for pure machine assertions). Booker and Bridges (product code writers) default to independent CP review; explicit reviewTier:none waives review for bounded analysis or small non-decision tasks, without requiring autoAccept:true. reviewTier:llm, autoAccept:false or explicit reviewerRole requests independent review. reviewTier:advisory collects independent feedback through the same reviewer lane but NEVER gates settlement: the verdict is recorded verbatim and the worker stays reported for parent acceptance. REWORK HARD BRAKE: the configured consecutive-REWORK cap stops automatic relaunch (worker+review blocked) unless the parent explicitly requeued that round; Williams must inspect receipts, clarify AC/change approach, then requeue with a fresh one-round token. No blind Worker/CP ping-pong. Explicit deterministic + autoAccept:true still requires ALL objective assertions (file:/artifact:, exit code 0); prose test counts are not verified automatically and route to review. CP/parent and review tasks never auto-accept. Exempt reports still need clean complete delivery, tangible evidence and every recognizable machine assertion; incomplete/failed/unverified/pending reports remain reported with rework/verification reasons and blocked dependencies, without an unnecessary automatic reviewer. Existing current-delivery reviewers and CP REWORK obligations remain binding; never cancel old reviewers to apply defaults.",
+		"REVIEW POLICY: Booker and Bridges default to no independent CP reviewer for low-risk tasks; Ayton/Cameron retain their review-exempt defaults. riskTier=high or crossModule=true requires independent CP review even over reviewTier:none or deterministic. In full-team work bind slices to one Phase Gate so CP reviews the integrated diff once. Explicit reviewTier:llm/reviewerRole requests blocking review; reviewTier:advisory remains non-blocking; autoAccept:false requests review; for low-risk work reviewTier:none takes precedence over autoAccept:false. REWORK HARD BRAKE: the configured consecutive-REWORK cap stops automatic relaunch unless the parent explicitly requeued. Explicit deterministic + autoAccept:true still requires ALL objective assertions (file:/artifact:, exit code 0); prose test counts are not verified automatically. CP/parent and review tasks never auto-accept. Exempt reports remain reported until parent acceptance with evidence. Existing current-delivery reviewers and CP REWORK obligations remain binding.",
 		"READ MODE: read-only scout/inventory/audit tasks may set readMode:\"snapshot\" to declare they do NOT depend on a writer's uncommitted in-flight output — snapshot reads run in parallel with active writers on the same files (only sharedResources still conflict). Default readMode:\"strict\" waits for in-flight writers to land their writes before the read task may start. readMode:\"snapshot\" requires writePaths=[] and a non-writer role; writer tasks cannot set it. Prefer strict when the read must reflect the writer's final state (review/verification); prefer snapshot for independent reconnaissance, inventory, or code archaeology that tolerates stale reads.",
 		"AUTO-WORKTREE ESCAPE: when a ready writable task conflicts with an in-flight task in the main tree but has no sharedResources conflict and the main tree is clean, the scheduler may provision a task-owned git worktree (isolation:\"worktree\", worktreeOwned:true) so both proceed in parallel. The owning child commits its own changes early; integration is serial via the designated integrator; merged/clean auto-worktrees are reclaimed by /team gc --worktrees (never --force/-D). Only-read tasks and sharedResources conflicts NEVER get auto-worktrees.",
 		]),
@@ -4047,6 +4060,8 @@ export interface ReviewPolicyInput {
 	reviewerRole?: string;
 	declaredReadOnly?: boolean;
 	id?: string; gateId?: string; kind?: TaskKind;
+	riskTier?: "low" | "high";
+	crossModule?: boolean;
 }
 
 export interface ReviewPolicyDecision {
@@ -4087,9 +4102,6 @@ export function decideReviewPolicy(
 		reason,
 	});
 	// An explicitly selected reviewer changes WHO provides advisory feedback, never its non-gating nature.
-	if (input.reviewTier === "advisory") {
-		return decision("advisory", 'reviewTier "advisory" collects non-gating independent feedback');
-	}
 	if (input.reviewerRole?.trim() || input.reviewTier === "llm") {
 		return decision("blocking", input.reviewerRole?.trim()
 			? `explicit reviewerRole ${input.reviewerRole} forces independent review`
@@ -4097,16 +4109,29 @@ export function decideReviewPolicy(
 	}
 	const registered = input.id && board ? board.tasks.find(task => task.id === input.id) : undefined;
 	const gated = Boolean(registered && ["booker", "bridges"].includes(role) && gateForSlice(board!, registered));
-	if (gated && input.autoAccept === true && hasMachineAssertions(registered!)) {
-		return decision("deterministic", "validated Phase Gate owns semantics; machine-only autoAccept slice may self-settle");
+	if (gated) {
+		if (input.autoAccept === true && hasMachineAssertions(registered!)) {
+			return decision("deterministic", "validated Phase Gate owns semantics; machine-only autoAccept slice may self-settle");
+		}
+		return decision("exempt", "registered Phase Gate owns the slice's single integrated independent review");
+	}
+	// Advisory remains explicitly non-gating, regardless of the task's risk label.
+	if (input.reviewTier === "advisory") {
+		return decision("advisory", 'reviewTier "advisory" collects non-gating independent feedback');
+	}
+	if (input.riskTier === "high" || input.crossModule === true) {
+		return decision("blocking", input.riskTier === "high" ? "high-risk delivery requires independent CP review" : "cross-module delivery requires independent CP review");
 	}
 	if (input.reviewTier === "none") {
 		return decision("exempt", 'reviewTier "none" waives reviewer spawn (takes precedence over autoAccept:false)');
 	}
 	if (input.reviewTier === "deterministic" && input.autoAccept === true) {
-		return decision("deterministic", gated ? "deterministic slice self-settles; independent semantics are owned by its Phase Gate" : "deterministic+autoAccept automatic settlement route");
+		return decision("deterministic", "deterministic+autoAccept automatic settlement route");
 	}
-	if (gated) return decision("exempt", "registered Phase Gate owns the slice's independent semantic review");
+	if (role === "booker" || role === "bridges") {
+		if (input.autoAccept === false) return decision("blocking", "autoAccept:false explicitly requests independent review");
+		return decision("exempt", `${role} low-risk default review-exempt`);
+	}
 	if (input.autoAccept === false) {
 		return decision("blocking", "autoAccept:false explicitly requests independent review");
 	}
@@ -4166,6 +4191,10 @@ export function canAmendTask(task: Pick<WorkTask, "status">): { ok: true } | { o
  */
 export interface AmendInput {
 	id: string;
+	workflowMode?: "quick" | "team";
+	riskTier?: "low" | "high";
+	crossModule?: boolean;
+	routingReason?: string;
 	requestIds?: string[];
 	brief?: string;
 	acceptance?: string[];
@@ -4317,6 +4346,22 @@ function amendTaskMutable(board: WorkLedger, input: AmendInput, cwd: string): Wo
 		if (typeof input.title !== "string" || !input.title.trim()) throw new Error(`${task.id}: title must be a non-empty string.`);
 		task.title = input.title.trim();
 		changed.push("title");
+	}
+	if (input.workflowMode !== undefined) {
+		if (!["quick", "team"].includes(input.workflowMode)) throw new Error(`${task.id}: workflowMode must be quick or team.`);
+		priorValues.workflowMode = task.workflowMode; task.workflowMode = input.workflowMode; changed.push("workflowMode");
+	}
+	if (input.riskTier !== undefined) {
+		if (!["low", "high"].includes(input.riskTier)) throw new Error(`${task.id}: riskTier must be low or high.`);
+		priorValues.riskTier = task.riskTier; task.riskTier = input.riskTier; changed.push("riskTier");
+	}
+	if (input.crossModule !== undefined) {
+		if (typeof input.crossModule !== "boolean") throw new Error(`${task.id}: crossModule must be a boolean.`);
+		priorValues.crossModule = task.crossModule; task.crossModule = input.crossModule; changed.push("crossModule");
+	}
+	if (input.routingReason !== undefined) {
+		if (typeof input.routingReason !== "string") throw new Error(`${task.id}: routingReason must be a string.`);
+		priorValues.routingReason = task.routingReason; task.routingReason = input.routingReason.trim(); changed.push("routingReason");
 	}
 	if (input.acceptance !== undefined) {
 		if (!Array.isArray(input.acceptance) || !input.acceptance.length || !input.acceptance.every(a => typeof a === "string" && a.trim())) {
@@ -4797,6 +4842,7 @@ export const REPORT_INLINE_CLIP = 1800;
  */
 export const CHILD_LEASE_FIELDS = [
 	"id", "title", "requestIds", "role", "dependsOn", "readPaths", "writePaths", "acceptance", "status", "reason",
+	"workflowMode", "riskTier", "crossModule", "routingReason",
 	"kind", "gateId", "gateTaskIds", "gateCheckCommand", "gateFixFor", "artifactReadyReversible",
 	"readMode", "declaredReadOnly", "sharedResources", "isolation", "worktreePath", "worktreeOwned", "worktreeBranch", "autoWorktreeFailedAt",
 	"runId", "sessionId", "dispatchedAt", "completedAt", "archivedAt", "executionTransport", "retryCount", "completedNotifiedRunId",

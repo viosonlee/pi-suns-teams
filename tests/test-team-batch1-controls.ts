@@ -117,8 +117,8 @@ try {
 		assert.equal(decideReviewPolicy('booker', { reviewTier: 'deterministic', autoAccept: true }).automaticSettlement, true);
 		assert.equal(decideReviewPolicy('ayton', {}).exemptByDefault, true);
 		assert.equal(decideReviewPolicy('cameron', {}).exemptByDefault, true);
-		assert.equal(decideReviewPolicy('booker', {}).spawnReviewerOnDelivery, true);
-		assert.equal(decideReviewPolicy('bridges', {}).spawnReviewerOnDelivery, true);
+		assert.equal(decideReviewPolicy('booker', {}).spawnReviewerOnDelivery, false);
+		assert.equal(decideReviewPolicy('bridges', {}).spawnReviewerOnDelivery, false);
 		assert.equal(decideReviewPolicy('cp', {}).exemptByDefault, true, 'cp consult default exempt via unified policy');
 		// autoAccept:false on unset tier explicitly requests review (for writer roles):
 		assert.equal(decideReviewPolicy('booker', { autoAccept: false }).spawnReviewerOnDelivery, true);
@@ -133,7 +133,7 @@ try {
 		assert.equal(isReviewExempt(mk({ reviewTier: 'none', autoAccept: false })), true);
 		assert.equal(isReviewExempt(mk({ reviewerRole: 'cp' })), false);
 		assert.equal(isReviewExempt(mk({ reviewTier: 'llm' })), false);
-		assert.equal(isReviewExempt(mk({})), false);
+		assert.equal(isReviewExempt(mk({})), true);
 	});
 
 	await test('1.4 manualDispatch preserved on rework return to ready (evidence origin survives consumption)', async () => {

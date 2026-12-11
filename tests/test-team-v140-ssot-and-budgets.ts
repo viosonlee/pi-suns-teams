@@ -143,7 +143,7 @@ try {
 		assert.equal(late.task.status, "done"); assert.deepEqual(late.task.evidence, acceptedEvidence); assert.equal(advisor.status, "done");
 	});
 	await test("blocking manual done needs an explicit reason recorded with the current delivery", () => {
-		const f = fixture(); assert.equal(decideReviewPolicy(f.task.role, f.task).requireIndependentReview, true);
+		const f = fixture({ riskTier: "high" }); assert.equal(decideReviewPolicy(f.task.role, f.task).requireIndependentReview, true);
 		for (const reason of [undefined, "", "   "]) assert.throws(() => updateTask(f.board, { id: f.task.id, status: "done", evidence: [artifact], reason }), /blocking review.*valid PASS.*reason/);
 		accept(f, "Williams explicitly waives this scoped independent review after inspecting evidence");
 		assert.equal(f.task.status, "done"); assert.ok(f.task.evidence.some(line => line.includes("[MANUAL_REVIEW_WAIVER]") && line.includes(deliveryVersionOf(f.task))));
@@ -244,7 +244,7 @@ try {
 			const defaults = defaultConfig(); const committed = JSON.parse(readFileSync(resolve("config/team.default.json"), "utf8"));
 			assert.deepEqual(defaults.fallbacks, committed.fallbacks); assert.equal(defaults.parentScoutQuota, 6); assert.equal(committed.parentScoutQuota, 6); assert.equal(PARENT_SCOUT_READ_LIMIT, 240);
 			assert.equal(defaults.reworkBrakeDefault, committed.reworkBrakeDefault); assert.equal(defaults.reworkBrakeExplicit, committed.reworkBrakeExplicit);
-			const policy = buildPolicy("standard", defaults); assert.match(policy, /up to 6 light locating probes/); assert.match(policy, /Williams/); assert.match(policy, /SOLO/); assert.match(policy, /LIGHT DELEGATION/); assert.match(policy, /FULL TEAMS/); assert.match(policy, /TASK_CONTRACT\.md/); assert.match(policy, /after 1 consecutive REWORK \(2/); assert.ok(!policy.includes("无进度熔断上限"));
+			const policy = buildPolicy("standard", defaults); assert.match(policy, /up to 6 light locating probes/); assert.match(policy, /Williams/); assert.match(policy, /QUICK PATH/); assert.match(policy, /LIGHT DELEGATION/); assert.match(policy, /FULL TEAMS/); assert.match(policy, /TASK_CONTRACT\.md/); assert.match(policy, /after 1 consecutive REWORK \(2/); assert.ok(!policy.includes("无进度熔断上限"));
 			const cp = readFileSync(resolve("agents/cp.md"), "utf8"); assert.match(cp, /P0/); assert.match(cp, /P1/); assert.match(cp, /Diff-First/); assert.match(cp, /MUST.*VERDICT: PASS/);
 		} finally { await h.shutdown(); }
 	});

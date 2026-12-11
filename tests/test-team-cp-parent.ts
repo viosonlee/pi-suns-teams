@@ -138,8 +138,8 @@ test("the cp child is the sole default independent reviewer in read-only bwrap s
 test("Booker is directly eligible for difficult implementation and local decisions without failure thresholds", () => {
 	for (const mode of ["economy", "strict"] as const) {
 		const policy = buildPolicy(mode, cfg);
-		assert.match(policy, /booker \(Devin Booker — Scorer\): High-difficulty\/high-risk implementation/);
-		assert.match(policy, /no prerequisite failure count or module-count threshold/);
+		assert.match(policy, /booker \(Devin Booker — Default Code Executor & Complexity Specialist\): Default executor for bounded low-risk code fixes and owner for difficult architecture/);
+		assert.match(policy, /Booker is the default executor for clear low-risk code fixes and also handles hard or high-risk implementation/);
 	}
 	assert.match(buildPolicy("economy", cfg), /does not require bridges to fail first/);
 	assert.match(buildPolicy("economy", cfg), /DELEGATION_REASON/);

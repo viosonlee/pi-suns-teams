@@ -20,8 +20,8 @@
 | 角色 | 代号 | 权限约束 | 职责定位 | 思考等级 |
 |---|---|---|---|---|
 | **Chris Paul** | `cp` | **严格只读**（Native 支持 `bwrap`，Hosted 以宿主/扩展实际能力为准） | **独立裁判**：先看 diff 与 harness 证据，仅在 AC/契约内 P0/P1 缺陷上要求返工；无阻断缺陷且 AC 已验证必须 PASS，风格建议进 ADVISORY。Williams 独占规划、仲裁与最终收口。 | 按角色配置 |
-| **Devin Booker** | `booker` | **读写** | **复杂实现专家**：并发、协议、跨模块与疑难修复；不承接例行构建/部署。产品代码默认独立审核；常规明确切片可用机器验收或显式免审，保留阶段末组合审核。 | 按角色配置 |
-| **Mikal Bridges** | `bridges` | **读写** | **常规开发与侦察**：执行既定方向；`declaredReadOnly` 侦察默认不建 reviewer，交付仍需 Williams 接受。 | 按角色配置 |
+| **Devin Booker** | `booker` | **読み書き** | **既定のコード実行者兼複雑実装の担当**：小さく明確な低リスク修正と、並行処理・プロトコル・複数モジュール・難しい原因調査を担当。通常のビルド・デプロイは担当しない。低リスクでは CP 二次レビューを省略し、高リスクまたは複数モジュールの変更は統合後にレビューする。 | 役割設定に従う |
+| **Mikal Bridges** | `bridges` | **読み書き** | **通常開発・一括変更・調査**：低リスクでは CP 二次レビューを既定で省略し、複雑な複数モジュール作業では Full Teams に参加する。成果物には証拠を添え、Williams が受け入れる。 | 役割設定に従う |
 | **Deandre Ayton** | `ayton` | **仅测试/产物范围写入与授权实机 QA** | 测试、回归、UIQA、日志与截图；禁止修改产品业务代码。默认免 CP 二审，但仍需证据验收。 | 按角色配置 |
 | **Cameron Johnson** | `cameron` | **构建/部署/文档范围写入** | 打包、部署、发布与追溯；不改核心业务逻辑，不重复 Ayton 测试。默认免 CP 二审。 | 按角色配置 |
 
@@ -30,7 +30,10 @@
 ## ✨ 关键特性
 
 - **动态账本与 DAG 任务队列（Team Ledger）**：支持将需求分解为 `Q-*` 需求与 `W-*` 有序工单，支持任务插队（`front/tail/before/after`）、读写冲突（Scope Collision）自动排队与依赖拓扑检查。
-- **审核策略 SSOT**：接收、自动结算与手动验收统一消费 `decideReviewPolicy()`。Booker/Bridges 产品实现默认独立审核；Ayton/Cameron、只读侦察、非审核 CP 简报及显式 `none` 默认停在 `reported` 由 Williams 接受；`advisory` 旁路审核不会把 worker 卡进 `reviewing`。
+- **審査ポリシー SSOT**：受信、自動受け入れ、手動受け入れは `decideReviewPolicy()` に統一される。Booker/Bridges の低リスク実装は既定で CP レビューを省略する。Ayton/Cameron、読み取り専用調査、非レビュー CP 照会、低リスクの `none` は `reported` のまま親セッションが受け入れる。`advisory` は worker を `reviewing` にせず、受け入れをブロックしない。
+- **二経路の協業**：小さく明確で低リスクな作業は Quick Path を使う。親セッションが直接対応するか Booker 一人に委任し、scout、完全な Q/W グラフ、CP 子セッション、各ラウンドの `team_goal` を必須にしない。高リスクまたは複数モジュールの作業は Full Teams を使い、独立したスライスを並行して実装・統合した後、CP が統合結果を一度レビューする。
+- **作業分類は自動でも手動でも指定可能**：親セッションは変更範囲、影響範囲、並行処理・安全性・プロトコルのリスクから経路を選ぶ。ユーザーは「Quick Path で進めて」「Full Teams で独立レビューして」のように明示できる。`team_tasks` では `workflowMode`、`riskTier`、`crossModule`、`routingReason` を任意で記録できる。毎回の指定は不要。高リスク・複数モジュールの指定は低リスク免除に優先し、`reviewTier: "llm"` または `reviewerRole` でレビューを明示できる。
+- **免除は自動完了を意味しない**：Quick Path でも実際の差分と必要な検証を確認し、親セッションが成果物を受け入れる。自動受け入れには `deterministic` の明示と、すべての受け入れ条件が機械検証可能であることが必要。既存タスクのレビュー義務は新しい既定値で取り消されない。
 - **中断恢复对账（Reconcile）**：网络闪断、会话中断或超时后，无需重跑，通过 `/team reconcile` 自动读取底层 JSONL 恢复子会话结果与分支状态。
 - **孤儿会话垃圾回收（GC）**：长期运行产生的庞大历史子任务会自动物理归档至 `sessions-archive/`，保证主扫描器轻量秒开。
 - **双模式自由切换**：支持 `standard`（标准模式）、`economy`（经济成本优先）与 `strict`（严格规范模式）。
@@ -39,7 +42,11 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
-### v1.4.3 — companion CLI 启动修复
+### v1.4.4 — Quick Path と Full Teams の二経路化
+
+低リスクの小さな修正では Booker 一人または親セッションの直接対応を使い、scout・CP reviewer・毎ラウンドの `team_goal` を省略する。高リスクまたは複数モジュールの作業は統合後に一度だけ独立レビューする。分類は親セッションが自動で判断し、ユーザーは希望する経路を明示できる。
+
+### v1.4.3 — companion CLI 起動修正
 
 修复安装 retirement companion 后运行 `pi` 报 `Cannot find module .../pi-teams-retirement`。
 服务端包显式声明不提供 CLI 扩展，pi-web 插件入口保留；更新无需移除 companion 或重启当前 daemon。
@@ -173,19 +180,21 @@
 
 ```typescript
 tools.team_tasks({ action: "add", tasks: [
-  { // Booker default: bounded technical decisions with independent CP review.
+  { // Cross-module concurrency fix: use Full Teams and one integrated CP Gate review.
     id: "W-1", title: "Fix the bounded cache race", role: "booker",
     requestIds: ["Q-1"], dependsOn: [],
     readPaths: ["src/cache.ts", "tests/cache.test.ts"],
     writePaths: ["src/cache.ts", "tests/cache.test.ts"],
-    acceptance: ["Concurrent cache access preserves existing behavior; provide diff and passing cache-test evidence."]
+    acceptance: ["Concurrent cache access preserves existing behavior; provide diff and passing cache-test evidence."],
+    workflowMode: "team", riskTier: "high", crossModule: true,
+    routingReason: "Concurrency behavior and implementation span modules"
   },
-  { // Simple Bridges task: execute a specified choice, skip the reviewer child (parent still accepts).
+  { // Clear low-risk edit: Quick Path defaults to no reviewer child (parent still accepts).
     id: "W-2", title: "Set the token error text to Invalid token", role: "bridges",
     requestIds: ["Q-1"], dependsOn: [],
     readPaths: ["src/errors.ts"], writePaths: ["src/errors.ts"],
     acceptance: ["Only the specified error text changes; provide scoped diff evidence."],
-    reviewTier: "none"
+    workflowMode: "quick", riskTier: "low"
   },
   { // Important task: explicitly request independent review, even for Booker.
     id: "W-3", title: "Implement the approved authentication policy", role: "booker",

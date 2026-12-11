@@ -159,6 +159,24 @@ try {
    assert.equal(f.board.tasks.filter(row => row.role === "cp").length, 1, "one phase CP slot");
   }
  });
+ await test("high-risk Gate slices share one integrated CP reviewer instead of per-slice reviewers", () => {
+  const f = phase({ count: 3, fields: { riskTier: "high", crossModule: true, reviewTier: "none" } });
+  for (const slice of f.slices) {
+   const policy = decideReviewPolicy(slice.role, slice, f.board);
+   assert.equal(policy.spawnReviewerOnDelivery, false, slice.id);
+   assert.equal(policy.mode, "exempt", slice.id);
+  }
+  assert.equal(f.board.tasks.filter(row => row.role === "cp").length, 1, "the integrated Phase Gate is the only CP review slot");
+ });
+await test("advisory Gate slices do not create extra per-slice reviewer slots", () => {
+ const f = phase({ count: 2, fields: { reviewTier: "advisory" } });
+ for (const slice of f.slices) {
+  const policy = decideReviewPolicy(slice.role, slice, f.board);
+  assert.equal(policy.mode, "exempt", slice.id);
+  assert.equal(policy.spawnReviewerOnDelivery, false, slice.id);
+ }
+ assert.equal(f.board.tasks.filter(row => row.role === "cp").length, 1, "only the integrated Phase Gate reviews");
+});
  await test("explicit llm/reviewerRole and existing blocking holds are not waived by Gate membership", () => {
   for (const fields of [{ reviewTier: "llm" }, { reviewerRole: "cp" }]) {
    const f = phase({ machine: true, fields }); const task = f.slices[0], delivery = publish(f.board, task, f.cwd);

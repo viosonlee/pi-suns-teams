@@ -126,7 +126,7 @@ await test("buildPolicy: three-tier rule names the quota, forbids builds, demand
 	assert.ok(/read with a small line limit, grep, find, ls/.test(policy));
 	assert.ok(/FORBIDDEN: deep line-by-line code reading, running builds\/tests\/suites/.test(policy));
 	// Phase 1 routes by actual parallel value, not an arbitrary mandatory worker count.
-	assert.ok(/FULL TEAMS — >=3 genuinely independent parallel slices/.test(policy));
+	assert.ok(/FULL TEAMS — high-risk, cross-module, high-risk concurrency\/protocol, or multi-stage build\/deploy\/hardware QA work/.test(policy));
 	assert.ok(/dispatch every genuinely independent ready slice/.test(policy));
 	assert.ok(/never invent a minimum worker count/.test(policy));
 	assert.equal(/never investigate codebases/.test(policy), false, "the old blanket ban must be gone");
