@@ -15,6 +15,7 @@ test('detectDestructiveOperation flags destructive markers across title/brief/ac
 		['rm -rf node_modules', 'rm -rf'],
 		['force-overwrite the release artifact', 'force-overwrite'],
 		['git clean -fdx', 'git clean -f'],
+		['restore a deleted branch from backup', 'branch/worktree recovery'],
 	] as const) {
 		const hits = detectDestructiveOperation({ title: text, acceptance: [] });
 		assert.ok(hits.some(h => h.label === label), `${text} → ${label} (got ${JSON.stringify(hits)})`);
@@ -46,6 +47,12 @@ test('destructiveOpEvidenceProblem requires read-only verification acceptance', 
 	const good2 = { id: 'W-x', title: 'force overwrite', acceptance: ['verify with git status --porcelain first'] };
 	assert.equal(destructiveOpEvidenceProblem(good2), null);
 	assert.equal(destructiveOpEvidenceProblem({ title: 'normal feature work', acceptance: ['tests pass'] }), null, 'non-destructive tasks unaffected');
+
+	const unsafeRecovery = { id: 'W-restore', title: 'restore a deleted branch', acceptance: ['inspect git status --porcelain'] };
+	assert.match(destructiveOpEvidenceProblem(unsafeRecovery)!, /target-aware uniqueness check/);
+	assert.equal(destructiveOpEvidenceProblem({ id: 'W-restore', title: 'restore a branch', acceptance: [
+		'capture git rev-list --left-right --count main...feature/recovery and require a non-zero branch-only count before recovery',
+	] }), null);
 });
 
 // ---- add-time gate ----
