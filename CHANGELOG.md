@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.4.5 — 関連タスク単位の Phase Gate 審査
+
+- 共通の feature、interface、acceptance loop を持つ関連タスクを一つの Phase Gate にまとめ、統合結果を一度審査する。
+- integration と必要な QA 前提タスクも Gate に含め、レビューの循環待ちを防ぐ。
+- 独立したグループは個別の Gate で進め、グループの完了後すぐに審査できるよう、親と各ロールの指示を更新する。
+- request ID やファイル数だけでグループを作らず、単独の高リスク作業は個別 reviewer を使う。明示要求・既存義務・根拠ある早期 safety/contract 審査は維持する。
+- Gate の独立進行と新しい routing 指示を検証する回帰ケースを追加する。
+
+検証: `npm test`（61/61 ファイル）、`git diff --check`。
+
 ## v1.4.4 — Quick Path と Full Teams の二経路化
 
 - 小さく明確で低リスクな作業は、親セッションが直接処理するか Booker 一人に委任できる。scout、完全な Q/W グラフ、CP 子セッション、各ラウンドの `team_goal` を必須にしない。

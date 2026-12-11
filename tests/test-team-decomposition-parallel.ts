@@ -129,6 +129,9 @@ await test("buildPolicy: three-tier rule names the quota, forbids builds, demand
 	assert.ok(/FULL TEAMS — high-risk, cross-module, high-risk concurrency\/protocol, or multi-stage build\/deploy\/hardware QA work/.test(policy));
 	assert.ok(/dispatch every genuinely independent ready slice/.test(policy));
 	assert.ok(/never invent a minimum worker count/.test(policy));
+	assert.ok(/group strongly related slices by shared feature, interfaces, and acceptance criteria/.test(policy));
+	assert.ok(/one Phase Gate per coherent integration boundary/.test(policy));
+	assert.ok(/retain an individual blocking review only for an explicit pre-integration safety or contract gate/i.test(policy));
 	assert.equal(/never investigate codebases/.test(policy), false, "the old blanket ban must be gone");
 	const disabled = buildPolicy("standard", cfgWith({ parentScoutQuota: 0 }));
 	assert.ok(/up to unlimited light locating probes/.test(disabled), "quota 0 reads as unlimited");

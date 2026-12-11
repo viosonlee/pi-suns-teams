@@ -177,6 +177,8 @@ test("legacy goal/call counters neither impose a cap nor authorize an audit", ()
 	assert.equal(allowed.block, false);
 	assert.equal(allowed.kind, undefined);
 	assert.equal(/subagent_type="cp"/.test(goalContinuePrompt(state, cfg)), false);
+	assert.match(goalContinuePrompt(state, cfg), /Group related implementation slices behind one Phase Gate/);
+	assert.match(goalContinuePrompt(state, cfg), /do not create per-slice CP reviews by default/i);
 	assert.match(buildGoalPolicy(cfg), /never authorize an audit/);
 });
 

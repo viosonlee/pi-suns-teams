@@ -168,6 +168,21 @@ try {
   }
   assert.equal(f.board.tasks.filter(row => row.role === "cp").length, 1, "the integrated Phase Gate is the only CP review slot");
  });
+await test("independent review groups open their own Gate without waiting on another group", () => {
+ const cwd = workspace(), board = newLedger(cwd), request = addRequest(board, "Two independent feature outcomes", "v140-gates");
+ for (const path of ["src/profile.ts", "src/search.ts"]) put(join(cwd, path), "initial fixture\n");
+ const rows = addTasks(board, [
+  spec(request.id, "W-PROFILE", { gateId: "W-GATE-PROFILE", readPaths: ["src/profile.ts"], writePaths: ["src/profile.ts"], deliverables: ["src/profile.ts"] }),
+  spec(request.id, "W-SEARCH", { gateId: "W-GATE-SEARCH", readPaths: ["src/search.ts"], writePaths: ["src/search.ts"], deliverables: ["src/search.ts"] }),
+  spec(request.id, "W-GATE-PROFILE", { role: "cp", kind: "gate", declaredReadOnly: true, gateTaskIds: ["W-PROFILE"] }),
+  spec(request.id, "W-GATE-SEARCH", { role: "cp", kind: "gate", declaredReadOnly: true, gateTaskIds: ["W-SEARCH"] }),
+ ], cwd);
+ const profile = rows.find(task => task.id === "W-PROFILE")!, profileGate = rows.find(task => task.id === "W-GATE-PROFILE")!, searchGate = rows.find(task => task.id === "W-GATE-SEARCH")!;
+ publish(board, profile, cwd); accept(board, profile);
+ assert.ok(readyTasks(board).includes(profileGate), "complete feature group can enter its integrated review");
+ assert.ok(!readyTasks(board).includes(searchGate), "unrelated incomplete group keeps its own Gate pending");
+ assert.equal(rows.find(task => task.id === "W-SEARCH")!.status, "ready", "independent implementation remains dispatchable");
+});
 await test("advisory Gate slices do not create extra per-slice reviewer slots", () => {
  const f = phase({ count: 2, fields: { reviewTier: "advisory" } });
  for (const slice of f.slices) {

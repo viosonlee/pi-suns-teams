@@ -31,8 +31,8 @@
 
 - **动态账本与 DAG 任务队列（Team Ledger）**：支持将需求分解为 `Q-*` 需求与 `W-*` 有序工单，支持任务插队（`front/tail/before/after`）、读写冲突（Scope Collision）自动排队与依赖拓扑检查。
 - **審査ポリシー SSOT**：受信、自動受け入れ、手動受け入れは `decideReviewPolicy()` に統一される。Booker/Bridges の低リスク実装は既定で CP レビューを省略する。Ayton/Cameron、読み取り専用調査、非レビュー CP 照会、低リスクの `none` は `reported` のまま親セッションが受け入れる。`advisory` は worker を `reviewing` にせず、受け入れをブロックしない。
-- **二経路の協業**：小さく明確で低リスクな作業は Quick Path を使う。親セッションが直接対応するか Booker 一人に委任し、scout、完全な Q/W グラフ、CP 子セッション、各ラウンドの `team_goal` を必須にしない。高リスクまたは複数モジュールの作業は Full Teams を使い、独立したスライスを並行して実装・統合した後、CP が統合結果を一度レビューする。
-- **作業分類は自動でも手動でも指定可能**：親セッションは変更範囲、影響範囲、並行処理・安全性・プロトコルのリスクから経路を選ぶ。ユーザーは「Quick Path で進めて」「Full Teams で独立レビューして」のように明示できる。`team_tasks` では `workflowMode`、`riskTier`、`crossModule`、`routingReason` を任意で記録できる。毎回の指定は不要。高リスク・複数モジュールの指定は低リスク免除に優先し、`reviewTier: "llm"` または `reviewerRole` でレビューを明示できる。
+- **二経路の協業**：小さく明確で低リスクな作業は Quick Path を使う。親セッションが直接対応するか Booker 一人に委任し、scout、完全な Q/W グラフ、CP 子セッション、各ラウンドの `team_goal` を必須にしない。関連作業が feature/interface/acceptance を共有する場合は、統合・QA 前提タスクを含む事前登録 Phase Gate でまとめてレビューする。独立グループは別々に進行する。
+- **作業分類は自動でも手動でも指定可能**：親セッションは変更範囲、影響範囲、並行処理・安全性・プロトコルのリスクから経路を選ぶ。ユーザーは希望を明示できる。`team_tasks` では `workflowMode`、`riskTier`、`crossModule`、`routingReason` を任意で記録できる。グループは共通 request ID やファイル数だけでは自動形成しない。`reviewTier: "llm"` または `reviewerRole` の明示指定は維持する。個別レビューはユーザーの明示要求、既存義務、または根拠ある早期 safety/contract checkpoint に限る。
 - **免除は自動完了を意味しない**：Quick Path でも実際の差分と必要な検証を確認し、親セッションが成果物を受け入れる。自動受け入れには `deterministic` の明示と、すべての受け入れ条件が機械検証可能であることが必要。既存タスクのレビュー義務は新しい既定値で取り消されない。
 - **中断恢复对账（Reconcile）**：网络闪断、会话中断或超时后，无需重跑，通过 `/team reconcile` 自动读取底层 JSONL 恢复子会话结果与分支状态。
 - **孤儿会话垃圾回收（GC）**：长期运行产生的庞大历史子任务会自动物理归档至 `sessions-archive/`，保证主扫描器轻量秒开。
@@ -42,9 +42,13 @@
 - **手动与自动派发协调**：`team_tasks add/update` 的 `autoDispatch:false` 为受影响任务持久保留手动派发权，不影响其他自动任务；用 `Agent` 提供完整任务说明/旧子会话 `resume`，或用 `team_dispatch` 显式释放给自动调度器。同一任务、同一角色的重复派发返回已有运行会话，不新增执行。重新排队的已执行任务默认保留手动恢复权，明确 `autoDispatch:true` 才授权后台重新派发。
 - **内置在线检查与自动更新**：支持一键 `/team check-update` 与 `/team update`。
 
-### v1.4.4 — Quick Path と Full Teams の二経路化
+### v1.4.5 — 関連タスク単位の Phase Gate 審査
 
-低リスクの小さな修正では Booker 一人または親セッションの直接対応を使い、scout・CP reviewer・毎ラウンドの `team_goal` を省略する。高リスクまたは複数モジュールの作業は統合後に一度だけ独立レビューする。分類は親セッションが自動で判断し、ユーザーは希望する経路を明示できる。
+関連する実装・統合・QA 前提タスクは、共通 feature/interface/acceptance loop ごとに一つの Phase Gate でレビューする。独立グループは別々に進み、完了したグループからレビューする。共通 request ID やファイル数だけではグループ化しない。単独の高リスク作業は個別 reviewer を使う。
+
+### v1.4.4 — Quick Path と Full Teams の二経路化（当時の記録）
+
+低リスクの小さな修正では Booker 一人または親セッションの直接対応を使い、scout・CP reviewer・毎ラウンドの `team_goal` を省略する。このリリース当時のレビュー記録は現行の grouped review 規約を定義しない。現行規約は「Phase Gate、双態依存と契約アンカー」節を参照。
 
 ### v1.4.3 — companion CLI 起動修正
 
@@ -71,12 +75,12 @@
 - 阻断审核任务没有当前有效 PASS 时，手动 `done` 需非空 `reason`，以 `[MANUAL_REVIEW_WAIVER]` 留痕；活跃/不确定租约、活跃审核与机器 FAIL 不可豁免。Advisory 只提供反馈，可修复历史 `reviewing` 卡态且不复活终态 worker。
 - `parentScoutQuota` 默认 **6**，轻量 `read` 上限 **240 行**。`defaultConfig()` fallback 与 `config/team.default.json` 一致；公开 schema 暴露只读/快照/共享资源/隔离/侦察与 `amend.publish`。
 - `reworkBrakeDefault: 1`、`reworkBrakeExplicit: 2` 可在 `team.json` 调回旧 `2/4`。刹车判定在计入本次 REWORK 后执行：普通默认首个 REWORK 即 blocked；Williams 明确裁决后才能给新一轮 requeue token，不能静默乒乓。
-- Williams 按 Solo（1–2 已知文件，不开 Teams）/轻委派（2–5 文件或实现+测试）/完整 Teams（>=3 真并行切片、高风险或长链路）路由。复杂目标先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，按验证闭环合并接口与调用方，常规片段优先机器验收并保留阶段末单次组合 CP 审核。
+- Williams 按 Solo/轻委派/完整 Teams 路由；文件数不是自动分组依据。复杂目标先写 <=40 行 `.pi-team/TASK_CONTRACT.md`，按验证闭环合并接口与调用方，并按现行 Phase Gate 節でグループを判定する。
 - 下方 v1.3.x 及更早版本段落保留为历史记录；v1.4.0 当前默认以本节和 `config/team.default.json` 为准。
 
 #### Phase Gate、双态依赖与契约锚点
 
-- **一等 Gate**：通常将切片与 `kind: "gate"`、`role: "cp"`、`declaredReadOnly: true`、`gateTaskIds` 同批原子登记，并用 `gateId` 互相绑定；也可在派发前绑定已有 ready 切片，不允许悬空成员或事后给已接受任务补 Gate。常规 Booker/Bridges 切片不再逐个开 reviewer，机器断言全部通过可自动接受；显式 `llm`/`reviewerRole` 和既有审核义务不被绕过。Gate 自动生成不可手工结算的证据聚合节点，整阶段只派发一个严格只读 CP。
+- **一等 Gate**：通常将切片与 `kind: "gate"`、`role: "cp"`、`declaredReadOnly: true`、`gateTaskIds` 同批原子登记，并用 `gateId` 互相绑定；也可在派发前绑定已有 ready 切片，不允许悬空成员或事后给已接受任务补 Gate。Booker/Bridges 低风险任务无默认个别 reviewer。只将共享 feature/interface/acceptance loop 的相关任务组成一个 Gate，并把 integration 和 QA prerequisites 纳入成员，避免 Gate 外部 accepted-edge 前置造成循环；独立组使用独立 Gate，可各自推进。不得仅凭文件数或共享 request 自动分组。个别 review 仅限用户明示、既存義務、または根拠ある早期 safety/contract checkpoint。明示 `llm`/`reviewerRole` と既存義務は維持する。
 - **阶段闭环**：Gate 检查全部切片 AC、当前集成文件指纹、完整报告指针、实际命令退出码与 git diff 摘要。终止报告摄取时冻结全部写域字节；清理前仅为与冻结内容一致、且确实存在于 commit blob 的干净 worktree 保存 SHA/仓库身份，忽略文件和裸分支祖先关系不能冒充交付证明。安全 GC 可正常移除已合并树和分支，Gate 用保留 SHA 核验真实祖先关系，绝不把该证据当作强删许可。可用 `gateCheckCommand` 要求在当前代码写入完成之后启动的一次独立集成 QA/build 观测到准确命令 exit 0；先写测试再运行的同一 attempt 不能伪装成后启动的独立验证。未集成、缺契约、陈旧 manifest 或不完整执行身份均不接受 PASS。
 - **定向返工**：CP 的 `NEXT:` 必须指出具体切片 ID。已接受切片不被重新打开；Williams 新增带 `gateId` / `gateFixFor` 的修复任务，接受后显式 rearm 被阻塞的 Gate。Gate `ESCALATE` 同样归档为阻塞审核 epoch，Williams 仲裁后可用新 nonce 重开，不会误当成已接受的不可变 Gate。下一阶段对切片的普通依赖也会等待所属 Gate 真正 PASS；手动 reason 不能直接标 Gate 或内部聚合节点 done。
 - **双态依赖**：字符串默认 `accepted`；对象可写 `{ "taskId": "W-1", "mode": "artifact_ready" }`。弱依赖只允许共享工作区的可逆文件编写/只读分析，且须完整报告和当前 attempt 新鲜交付物；输入版本、完整报告 SHA、文件 SHA/mtime 与写域指纹均固定。Ayton 只编写 tests/artifacts，Cameron 只编写文档并声明 `artifactReadyReversible: true`；不能运行 bash、MCP、网络、构建、部署、设备、包装器或会话工具。执行另建 accepted-edge verifier，避免边写脚本边被活动测试发现。
@@ -167,7 +171,7 @@
 
 ### v1.1.4：决策权限、工单复核与完成条件
 
-- **历史 Booker 豁免已替代**：当前 Booker/Bridges 产品实现默认独立 CP 审核；明确 `none`、只读侦察和符合条件的确定性验收可减少仪式。Booker 保留有界技术决策，用户范围/全局仲裁与最终收口属于 Williams。
+- **历史記録**：当時の Booker/Bridges 製品実装には既定の独立 CP 審査が適用されていた。現在の既定は README 冒頭と Phase Gate 節に記載した grouped review 規約に従う。Booker 保留有界技术决策，用户范围/全局仲裁与最终收口属于 Williams。
 - **小工单显式豁免**：`reviewTier: "none"` 让小型、细粒度、非决策任务不生成 worker review，适用于 Bridges/Ayton/Cameron 的常规指定读写/检查；不增加工具权限，也不赋予自主决策权。真实取舍或缺失选择需上报，不能把执行豁免变成决策授权。
 - **显式策略精确优先级**：`reviewerRole`、`llm` 或 `autoAccept: false` 请求审核，但显式 `none` 优先于 `autoAccept: false` 的 spawn（不覆盖 reviewerRole）。`deterministic + autoAccept: true` 仅在 ALL AC 机器验证后自动结算：fresh `file:`/`artifact:` 与指定命令真实 exit 0；裸 `exit code 0` 或“N passed”不是命令证据。已有阻断 reviewer 不能静默取消；无当前 PASS 的手动免审必须 reason 留痕。
 - **豁免只改派发，不自动判定完成**：豁免任务不会根据报告里的措辞自动标 `done`（先后出过“将来时”被当成完成、`Status: pending` 配 `PASS` 被接受等问题）。唯一自动结算路径是 deterministic 客观断言（文件存在、退出码）；豁免交付一律由 Williams 验收，也仍然检查依赖是否完成。
