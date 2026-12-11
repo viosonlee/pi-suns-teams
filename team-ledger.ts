@@ -2251,6 +2251,22 @@ export function classifyUserInput(text: string): "work" | "feedback" {
 	return "work";
 }
 
+/** 短い続行・承認指示只在已有开放工作时作为反馈吸收，避免重复创建需求。 */
+export function isExistingWorkInstruction(text: string): boolean {
+	const normalized = text.trim().toLowerCase();
+	return /^(?:go on|continue|carry on|proceed|go ahead|keep going|sure|yes|okay?|approved?|execute|start now|continue now|[。、,.!！~…\s]*)$/i.test(normalized)
+		|| /^(?:继续(?:推进)?|接着做(?:吧)?|批准|授权|同意|可以|执行|确认|進めて|続けて|了解)[。、,.!！~…\s]*$/i.test(text.trim());
+}
+
+/** Existing work absorbs pure steering tokens; concrete new instructions remain user obligations. */
+export function classifyUserInputForLedger(text: string, board: WorkLedger): "user" | "feedback" {
+	const classified = classifyUserInput(text);
+	if (classified === "feedback") return "feedback";
+	const hasActiveWork = board.tasks.some(task => !terminalWork(task.status))
+		|| board.requests.some(request => request.status === "open" && request.kind !== "feedback");
+	return hasActiveWork && isExistingWorkInstruction(text) ? "feedback" : "user";
+}
+
 export function ledgerPrompt(board: WorkLedger, _slots = Infinity, validatedBatch?: WorkTask[], opts?: { compact?: boolean } & ReworkBrakeOverrides): string {
 	const reworkLimits = getReworkBrakeLimits(opts);
 	// Batch 2 §2.4: feedback notes are visible bookkeeping, never obligations — they do not appear in
@@ -4477,6 +4493,7 @@ const DESTRUCTIVE_OP_PATTERNS: Array<{ re: RegExp; label: string }> = [
 	{ re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r/i, label: "rm -rf" },
 	{ re: /force[- ]overwrite/i, label: "force-overwrite" },
 	{ re: /git\s+clean\s+-[a-zA-Z]*f/i, label: "git clean -f" },
+	{ re: /(?:restore|recover|recreate)[^\n]*\b(?:branch(?:es)?|worktrees?)\b|\b(?:branch(?:es)?|worktrees?)\b[^\n]*(?:restore|recover|recreate)/i, label: "branch/worktree recovery" },
 ];
 /** Read-only verification commands that prove a destructive op is safe (merge state, clean tree). */
 const READONLY_VERIFICATION_RE = /git\s+rev-list\b|git\s+branch\s+--merged|git\s+status\s+--porcelain|git\s+worktree\s+list\b|--left-right/i;
@@ -4519,6 +4536,12 @@ export function destructiveOpEvidenceProblem(task: { id?: string; title?: string
 	const hits = detectDestructiveOperation(task);
 	if (!hits.length) return null;
 	const acceptance = Array.isArray(task.acceptance) ? task.acceptance : [];
+	if (hits.some(hit => hit.label === "branch/worktree recovery")
+		&& !acceptance.some(step => /git\s+rev-list\b[^\n]*--left-right[^\n]*--count/i.test(String(step)))) {
+		return `${task.id ?? "(task)"}: branch/worktree recovery detected, but acceptance lacks a target-aware uniqueness check. `
+			+ "Before recreating anything, capture `git rev-list --left-right --count <actual-target>...<branch>` and require the branch to contain commits that are genuinely absent from the target. "
+			+ "An ancestor branch with zero unique commits is already integrated and must not trigger recovery.";
+	}
 	const verificationSteps = acceptance.filter(a => READONLY_VERIFICATION_RE.test(String(a)));
 	if (verificationSteps.length === 0) {
 		const labels = [...new Set(hits.map(h => h.label))].join(", ");

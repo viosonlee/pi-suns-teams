@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { classifyUserInput, newLedger, addRequest, completionBlockers, ledgerPrompt } from '../team-ledger.ts';
+import { classifyUserInput, classifyUserInputForLedger, newLedger, addRequest, addTasks, completionBlockers, ledgerPrompt } from '../team-ledger.ts';
 
 let passed = 0;
 const test = (name: string, fn: () => void) => { fn(); passed++; console.log(`✓ ${name}`); };
@@ -16,6 +16,18 @@ test('rework-H3: steering/approval tokens are WORK, never silently absorbed', ()
 	}
 	// mixed feedback + instruction is still work
 	assert.equal(classifyUserInput('thanks, now fix the build'), 'work');
+});
+
+test('continuation tokens do not create duplicate requests while existing work is active', () => {
+	const board = newLedger();
+	const request = addRequest(board, 'implement the approved change', 'input:Q-1');
+	addTasks(board, [{ id: 'W-1', title: 'implementation', role: 'booker', requestIds: [request.id],
+		dependsOn: [], readPaths: [], writePaths: ['src/change.ts'], acceptance: ['verified'] }], process.cwd());
+	for (const text of ['go on', 'continue', '继续推进', '批准', '進めて']) {
+		assert.equal(classifyUserInputForLedger(text, board), 'feedback', text);
+	}
+	assert.equal(classifyUserInputForLedger('go on and edit src/change.ts', board), 'user');
+	assert.equal(classifyUserInputForLedger('go on', newLedger()), 'user', 'without existing work, preserve a new objective');
 });
 
 test('classifier: status queries without action content are feedback', () => {

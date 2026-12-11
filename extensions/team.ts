@@ -17,7 +17,7 @@ import { join, isAbsolute, resolve, relative, dirname, sep } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	newLedger, addRequest, addTasks, addBacklog, updateTask, resolveRequest, terminalWork, needsLifecycleReconciliation, liveWork, occupiesSlot,
-	readyTasks, dispatchBatch, markDispatched, observeTask, completionBlockers, ledgerPrompt, moveTask, archivePrompt, classifyUserInput,
+	readyTasks, dispatchBatch, markDispatched, observeTask, completionBlockers, ledgerPrompt, moveTask, archivePrompt, classifyUserInput, classifyUserInputForLedger,
 	taskConflict, reviewingReadAllowed, autoWorktreeEligible, parseTeamTaskId, isDeterministic, isReviewTask, autoAcceptTask, createReviewerTask, nextDispatchableTasks,
 	reviewerTaskId, completeReviewTask, publishTasks, overlap, recordReview, reviewOriginFromDispatchLease, deliveryVersionOf, reviewRecordsOf,
 	reclaimStaleReviews, isActiveReviewHold, scopeBlockingLive, REVIEW_STALE_MS, pruneStaleReviews,
@@ -5978,7 +5978,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 		const ledger = board();
 		// Batch 2 §2.4: classify chatter vs work. Feedback is absorbed as a visible, non-blocking note
 		// (kind:"feedback") — it never enters the obligation backlog and never blocks completion.
-		const kind = classifyUserInput(event.text) === "feedback" ? "feedback" : "user";
+		const kind = classifyUserInputForLedger(event.text, ledger);
 		const receipt = addRequest(ledger, event.text, `input:Q-${ledger.nextRequest}`, kind);
 		(ledger.pendingInputIds ??= []).push(receipt.id); persist();
 	});
@@ -5999,7 +5999,7 @@ export default function teamExtension(pi: ExtensionAPI): void {
 				// rework-M4 fix: RPC/SDK prompts bypass the input hook but must obey the SAME
 				// classification contract — feedback here is absorbed as a non-blocking note,
 				// never re-queued as work by the fallback path.
-				const fallbackKind = classifyUserInput(event.prompt) === "feedback" ? "feedback" : "user";
+				const fallbackKind = classifyUserInputForLedger(event.prompt, ledger);
 				addRequest(ledger, event.prompt, `prompt:Q-${ledger.nextRequest}`, fallbackKind);
 			}
 			persist();
