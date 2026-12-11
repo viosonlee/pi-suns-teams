@@ -11,11 +11,12 @@ const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 export interface MonitorIdentity { parentId: string; sessionId: string; runId: string }
 export type MonitorPhase = "starting" | "waiting-model" | "streaming" | "tool" | "idle" | "shutdown";
 export interface MonitorEvent { at: number; kind: string; summary: string }
+export interface NativeExitObservation { at: number; code: number | null; signal: string | null }
 export interface MonitorSnapshot extends MonitorIdentity {
  v: 1; generation: string; sequence: number; sampledAt: number; activityAt: number; startedAt: number;
  phase: MonitorPhase; selectedModel?: string; responseModel?: string; thinking?: string;
  tool?: string; toolStartedAt?: number; pendingTools: number;
- repeatCount: number; repeatedTool?: string; failureCount: number; events: MonitorEvent[];
+ repeatCount: number; repeatedTool?: string; failureCount: number; events: MonitorEvent[]; nativeExit?: NativeExitObservation;
 }
 export interface MonitorNativeRuntime { sessionId: string; runId?: string; pid?: number; startedAt: number; completed: boolean; exitCode: number | null; model?: string; thinking?: string }
 export interface MonitorRow {
@@ -65,6 +66,7 @@ function validSnapshot(value: any, expected: MonitorIdentity): value is MonitorS
   && ["selectedModel", "responseModel", "thinking", "tool", "repeatedTool"].every(k => value[k] === undefined || (typeof value[k] === "string" && value[k].length <= 240))
   && ["repeatCount", "failureCount", "pendingTools"].every(k => Number.isSafeInteger(value[k]) && value[k] >= 0)
   && (value.toolStartedAt === undefined || time(value.toolStartedAt))
+  && (value.nativeExit === undefined || (time(value.nativeExit?.at) && (value.nativeExit.code === null || Number.isSafeInteger(value.nativeExit.code)) && (value.nativeExit.signal === null || (typeof value.nativeExit.signal === "string" && value.nativeExit.signal.length <= 32))))
   && Array.isArray(value.events) && value.events.length <= MONITOR_MAX_EVENTS
   && value.events.every((event: any) => time(event?.at) && typeof event.kind === "string" && event.kind.length <= 40 && typeof event.summary === "string" && event.summary.length <= 240);
 }
@@ -84,6 +86,23 @@ export function readMonitorSnapshot(agentDir: string, expected: MonitorIdentity)
  } catch { return undefined; } finally { if (fd !== undefined) closeSync(fd); }
 }
 /** No tool arguments or output bodies are persisted. Fingerprints are bounded and process-local. */
+export function recordNativeExit(agentDir: string, expected: MonitorIdentity, exit: NativeExitObservation & { startedAt: number; model?: string; thinking?: string }): void {
+ if (!safeId(expected.parentId) || !safeId(expected.sessionId) || !safeId(expected.runId)) return;
+ let snapshot = readMonitorSnapshot(agentDir, expected);
+ if (!snapshot) {
+  try { lstatSync(join(directory(agentDir, expected.parentId, false), filename(expected.sessionId))); return; }
+  catch (err: any) { if (err?.code !== "ENOENT") return; }
+  snapshot = new MonitorCollector(expected, exit.startedAt).snapshot;
+ }
+ snapshot.nativeExit = { at: exit.at, code: exit.code, signal: exit.signal };
+ snapshot.phase = "shutdown"; snapshot.sampledAt = exit.at; snapshot.sequence++;
+ if (!snapshot.selectedModel && exit.model) snapshot.selectedModel = monitorText(exit.model, 240);
+ if (!snapshot.thinking && exit.thinking) snapshot.thinking = monitorText(exit.thinking, 40);
+ snapshot.events.push({ at: exit.at, kind: "native-exit", summary: `Native runner observed exit (${exit.signal ?? `code ${exit.code ?? "unknown"}`})` });
+ snapshot.events = snapshot.events.slice(-MONITOR_MAX_EVENTS);
+ while (snapshot.events.length && Buffer.byteLength(JSON.stringify(snapshot)) > MONITOR_MAX_BYTES) snapshot.events.shift();
+ try { writeMonitorSnapshot(agentDir, snapshot); } catch { /* Runtime observation must never affect child completion. */ }
+}
 function boundedFingerprint(value: unknown): string | undefined {
  let remaining = 8192, nodes = 512, truncated = false;
  function visit(item: any, depth: number): string {
@@ -172,7 +191,15 @@ export function buildMonitorRow(task: WorkTask, snapshot: MonitorSnapshot | unde
   if (current.phase === "waiting-model" && now - current.activityAt > 120000) { if (row.health === "normal") row.health = "needs-attention"; row.reasons.push("No model activity for 120s; network/backoff/long reasoning are possible"); }
   if (current.phase === "tool" && current.toolStartedAt && now - current.toolStartedAt > 180000) { if (row.health === "normal") row.health = "needs-attention"; row.reasons.push(`Tool ${current.tool} has been running >180s; long tools are not necessarily stuck`); }
  }
- if (native?.completed) { row.phase = "stopped"; if (task.status === "running" || task.status === "uncertain") { row.health = "exit-unreconciled"; row.reasons.push(`Runner observed process exit (${native.exitCode ?? "signal"}); report reconciliation pending`); } }
+ const nativeExit = current?.nativeExit;
+ if (native?.completed || nativeExit) {
+  row.phase = "stopped";
+  if (task.status === "running" || task.status === "uncertain") {
+   row.health = "exit-unreconciled";
+   const code = nativeExit?.signal ?? (nativeExit?.code === null || nativeExit?.code === undefined ? native?.exitCode ?? "signal" : `code ${nativeExit.code}`);
+   row.reasons.push(`Runner observed process exit (${code}); report reconciliation pending`);
+  }
+ }
  if (!current) row.reasons.push("No current-attempt telemetry; requested/configured model is not proof of actual model");
  return row;
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — TUI 子エージェント監視
+
+- 読み取り専用の `/team agents` 一覧・詳細、`--watch` widget、`--json` を追加。
+- attempt に紐づく有界な Native telemetry と、モデル・活動・待ち時間・繰り返し・終了未対帳の観測表示を追加。runner が確認した終了コードは短期 runtime cache の退避後も snapshot に保持します。
+- Pi TUI PTY 検証に隔離 provider 設定を追加し、初回ログイン画面が入力を遮る環境でも再現可能にする。
+- 実行中セッションを再起動・移行せず、公開／インストール手順は別途行う。
+
+検証: `npm test`（63/63 ファイル）、Native CLI と TUI PTY の隔離実行。
+
 ## v1.4.5 — 関連タスク単位の Phase Gate 審査
 
 - 共通の feature、interface、acceptance loop を持つ関連タスクを一つの Phase Gate にまとめ、統合結果を一度審査する。

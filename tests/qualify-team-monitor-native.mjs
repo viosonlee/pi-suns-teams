@@ -25,7 +25,7 @@ try{
  {agentDir:root,cwd:root,parentSessionId:parentId,teamExtensionPath:resolve(process.argv[2] ?? resolve(import.meta.dirname,'../extensions/team.ts')),getModelOverride:()=>undefined});
  assert.equal(result.status,'completed',JSON.stringify(result));
  const snapshot=readMonitorSnapshot(root,{parentId,sessionId:result.sessionId,runId});
- assert.ok(snapshot,'real child telemetry must exist');assert.equal(snapshot.selectedModel,'monitor-fixture/fixture-model');assert.equal(snapshot.responseModel,'monitor-fixture/fixture-model');assert.equal(snapshot.phase,'shutdown');
+ assert.ok(snapshot,'real child telemetry must exist');assert.equal(snapshot.selectedModel,'monitor-fixture/fixture-model');assert.equal(snapshot.responseModel,'monitor-fixture/fixture-model');assert.equal(snapshot.phase,'shutdown');assert.equal(snapshot.nativeExit?.code,0,'parent exit evidence must remain after runtime eviction');
  const runtime=monitorNativeRuntimes(parentId).find(x=>x.sessionId===result.sessionId);assert.equal(runtime.model,'monitor-fixture/fixture-model');assert.equal(runtime.completed,true);
  assert.equal(requests,1);
  console.log(JSON.stringify({realNativeCli:true,localProviderRequests:requests,selectedModel:snapshot.selectedModel,responseModel:snapshot.responseModel,phase:snapshot.phase,exitCode:runtime.exitCode}));

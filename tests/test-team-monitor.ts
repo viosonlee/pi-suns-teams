@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildMonitorRow, MonitorCollector, monitorText, readMonitorSnapshot, writeMonitorSnapshot, removeMonitorSnapshot, MONITOR_MAX_BYTES } from "../team-monitor.ts";
+import { buildMonitorRow, MonitorCollector, monitorText, readMonitorSnapshot, writeMonitorSnapshot, removeMonitorSnapshot, recordNativeExit, MONITOR_MAX_BYTES } from "../team-monitor.ts";
 import { AgentMonitorPanel, createAgentMonitorUI } from "../team-monitor-ui.ts";
 import { installMonitorCollector } from "../team-monitor-hooks.ts";
 import type { WorkTask } from "../team-ledger.ts";
@@ -27,6 +27,17 @@ try {
   assert.throws(() => writeMonitorSnapshot(root, { ...c.sample(), parentId: "../foreign" }));
   removeMonitorSnapshot(root, { ...identity, runId: "foreign" }); assert.ok(existsSync(file));
   removeMonitorSnapshot(root, identity); assert.ok(!existsSync(file));
+ });
+ test("parent exit evidence survives runtime-cache eviction until reconciliation", () => {
+  const c = new MonitorCollector(identity, 10000); writeMonitorSnapshot(root, c.sample(11000));
+  recordNativeExit(root, identity, { at: 12000, startedAt: 10000, code: 7, signal: null });
+  const exited = readMonitorSnapshot(root, identity)!;
+  assert.deepEqual(exited.nativeExit, { at: 12000, code: 7, signal: null });
+  const row = buildMonitorRow(task, exited, undefined, undefined, 13000);
+  assert.equal(row.phase, "stopped"); assert.equal(row.health, "exit-unreconciled");
+  assert.equal(buildMonitorRow({ ...task, status: "reported" }, exited, undefined, undefined, 13000).health, "normal");
+  recordNativeExit(root, { ...identity, runId: "stale-run" }, { at: 14000, startedAt: 10000, code: 0, signal: null });
+  assert.equal(readMonitorSnapshot(root, identity)?.nativeExit?.at, 12000);
  });
  test("same-input/output repetitions and A-B cycles warn, no-op/failed edits do not clear warning", () => {
   const c = new MonitorCollector(identity, 10000);

@@ -3,6 +3,9 @@ from pathlib import Path
 fixture=str(Path(__file__).resolve().parent/'fixtures'/'monitor-tui.ts')
 root=tempfile.mkdtemp(prefix='pi-monitor-pty-');os.chmod(root,0o700)
 master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',36,100,0,0))
+# モデルを設定し、初回ログイン画面が TUI 入力を遮らないようにする。
+models={'providers':{'monitor-fixture':{'baseUrl':'http://127.0.0.1:9/v1','api':'openai-completions','apiKey':'fixture-no-secret','models':[{'id':'fixture-model','reasoning':False,'input':['text'],'contextWindow':32000,'maxTokens':1000}]}}}
+Path(root,'models.json').write_text(json.dumps(models))
 env={**os.environ,'PI_CODING_AGENT_DIR':root,'TERM':'xterm-256color','PI_TEAMS_DISABLE_NATIVE_SPAWN':'1'}
 proc=subprocess.Popen(['pi','--no-mcp','--no-skills','--no-extensions','-e',fixture],stdin=slave,stdout=slave,stderr=slave,env=env,cwd='/tmp')
 os.close(slave);output=bytearray()

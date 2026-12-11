@@ -25,6 +25,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import { recoverChildReport, resolveChildSessionFile } from "./team-recovery.ts";
+import { recordNativeExit } from "./team-monitor.ts";
 
 export interface AgentProfile {
 	role: string;
@@ -825,6 +826,10 @@ export async function launchNativeSubagent(
 			...(status !== "completed" ? { logFile } : {}),
 		};
 		activeChild.outcome = info;
+		recordNativeExit(agentDir, { parentId: parentSessionId, sessionId: childSessionId, runId: runId ?? "" }, {
+			at: Date.now(), startedAt: activeChild.startedAt, code, signal: sig,
+			model: activeChild.model, thinking: activeChild.thinking,
+		});
 		resolveClose(info);
 		notifyCompletion(activeChild, info, options.onChildComplete);
 
