@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — TUI 子エージェント監視
+## v1.4.6 — TUI 子エージェント監視
 
 - 読み取り専用の `/team agents` 一覧・詳細、`--watch` widget、`--json` を追加。
 - attempt に紐づく有界な Native telemetry と、モデル・活動・待ち時間・繰り返し・終了未対帳の観測表示を追加。runner が確認した終了コードは短期 runtime cache の退避後も snapshot に保持します。
